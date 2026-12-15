@@ -26,7 +26,10 @@ pub mod simple;
 pub mod solve_control;
 pub mod structured;
 
-pub use case::{CaseDefinition, MrfSettings, SolverKind, TimeScheme};
+pub use case::{
+    BoundaryKind, BoundaryPatchDefinition, CaseDefinition, InletProfileKind, MrfSettings,
+    SolverKind, TimeScheme,
+};
 pub use error::{CoreError, CoreResult};
 pub use linalg::PreconditionerKind;
 pub use mesh::{BoundaryCondition, Patch, UnstructuredMesh};

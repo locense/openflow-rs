@@ -1,9 +1,15 @@
 //! VTK/VTU field output and ParaView `.pvd` time-series export.
 //!
-//! Delivered with the solvers (steady VTU in Phase 1/2, `.pvd` + `step_XXXX.vtu`
-//! sequences in Phase 4). Phase 0 fixes the naming contract only.
+//! Phase 2 delivers real steady VTU writing (ASCII XML unstructured grid,
+//! readable by ParaView): points, Tri3/Quad4 connectivity, and cell data
+//! `u`, `v`, `p` plus the `velocity` vector. The `.pvd` time-series
+//! collection lands in Phase 4 with transient snapshots and returns a
+//! structured [`IoError::NotImplemented`] until then.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+use cfd_core::mesh::UnstructuredMesh;
 
 use crate::error::{IoError, IoResult};
 
@@ -12,15 +18,143 @@ pub fn snapshot_file_name(step: u64) -> PathBuf {
     PathBuf::from(format!("step_{step:04}.vtu"))
 }
 
-/// Write a VTU field file. Not implemented until Phase 1.
-pub fn write_vtu(_path: &Path) -> IoResult<()> {
-    Err(IoError::NotImplemented {
-        feature: "VTU field writing",
-        phase: "Phase 1",
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn check_len(name: &str, values: &[f64], expected: usize) -> IoResult<()> {
+    if values.len() == expected {
+        Ok(())
+    } else {
+        Err(IoError::FieldMismatch(format!(
+            "field `{name}` has {} values, mesh has {expected} cells",
+            values.len()
+        )))
+    }
+}
+
+/// Render a steady field as VTU (ASCII XML) text.
+///
+/// Cell data: scalars `u`, `v`, `p` and vector `velocity` (z = 0).
+/// VTK cell types: 5 (triangle), 9 (quad).
+pub fn render_vtu(mesh: &UnstructuredMesh, u: &[f64], v: &[f64], p: &[f64]) -> IoResult<String> {
+    let n_cells = mesh.n_cells();
+    check_len("u", u, n_cells)?;
+    check_len("v", v, n_cells)?;
+    check_len("p", p, n_cells)?;
+    for (name, values) in [("u", u), ("v", v), ("p", p)] {
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(IoError::FieldMismatch(format!(
+                "field `{name}` contains non-finite values"
+            )));
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n\
+         <UnstructuredGrid>\n\
+         <Piece NumberOfPoints=\"{}\" NumberOfCells=\"{}\">",
+        mesh.n_nodes(),
+        n_cells
+    );
+
+    // Points.
+    out.push_str(
+        "<Points>\n<DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n",
+    );
+    for node in mesh.nodes() {
+        let _ = writeln!(out, "{:.17e} {:.17e} 0", node[0], node[1]);
+    }
+    out.push_str("</DataArray>\n</Points>\n");
+
+    // Cells: connectivity / offsets / types.
+    out.push_str("<Cells>\n<DataArray type=\"Int64\" Name=\"connectivity\" format=\"ascii\">\n");
+    for cell in mesh.cells() {
+        for (i, node) in cell.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let _ = write!(out, "{node}");
+        }
+        out.push('\n');
+    }
+    out.push_str("</DataArray>\n<DataArray type=\"Int64\" Name=\"offsets\" format=\"ascii\">\n");
+    let mut offset = 0_usize;
+    for cell in mesh.cells() {
+        offset += cell.len();
+        let _ = writeln!(out, "{offset}");
+    }
+    out.push_str("</DataArray>\n<DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n");
+    for cell in mesh.cells() {
+        let vtk_type = match cell.len() {
+            3 => 5,
+            4 => 9,
+            other => {
+                return Err(IoError::FieldMismatch(format!(
+                    "cell with {other} nodes has no VTU type mapping (Tri3/Quad4 only)"
+                )))
+            }
+        };
+        let _ = writeln!(out, "{vtk_type}");
+    }
+    out.push_str("</DataArray>\n</Cells>\n");
+
+    // Cell data.
+    out.push_str("<CellData Scalars=\"p\" Vectors=\"velocity\">\n");
+    for (name, values) in [("u", u), ("v", v), ("p", p)] {
+        let _ = writeln!(
+            out,
+            "<DataArray type=\"Float64\" Name=\"{}\" format=\"ascii\">",
+            xml_escape(name)
+        );
+        for value in values {
+            let _ = writeln!(out, "{value:.17e}");
+        }
+        out.push_str("</DataArray>\n");
+    }
+    out.push_str(
+        "<DataArray type=\"Float64\" Name=\"velocity\" NumberOfComponents=\"3\" format=\"ascii\">\n",
+    );
+    for i in 0..n_cells {
+        let _ = writeln!(out, "{:.17e} {:.17e} 0", u[i], v[i]);
+    }
+    out.push_str("</DataArray>\n</CellData>\n");
+
+    out.push_str("</Piece>\n</UnstructuredGrid>\n</VTKFile>\n");
+    Ok(out)
+}
+
+/// Write a steady field (`u`, `v`, `p` cell data) to a `.vtu` file.
+pub fn write_vtu(
+    path: &Path,
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+) -> IoResult<()> {
+    let text = render_vtu(mesh, u, v, p)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| IoError::Fs {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    std::fs::write(path, text).map_err(|source| IoError::Fs {
+        path: path.to_path_buf(),
+        source,
     })
 }
 
-/// Write a ParaView `.pvd` time-series collection. Not implemented until Phase 4.
+/// Write a ParaView `.pvd` time-series collection. Not implemented until
+/// Phase 4 (transient PIMPLE snapshots).
 pub fn write_pvd(_path: &Path) -> IoResult<()> {
     Err(IoError::NotImplemented {
         feature: "ParaView .pvd time-series export",
@@ -31,10 +165,80 @@ pub fn write_pvd(_path: &Path) -> IoResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cfd_core::mesh::{BoundaryCondition, Patch};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn tiny_mesh() -> Result<UnstructuredMesh, cfd_core::CoreError> {
+        let wall = BoundaryCondition::Wall {
+            velocity: [0.0, 0.0],
+        };
+        UnstructuredMesh::quad_grid(
+            2,
+            1,
+            [
+                Patch::new("west", wall),
+                Patch::new("east", wall),
+                Patch::new("south", wall),
+                Patch::new("north", wall),
+            ],
+            |x, y| [x, y],
+        )
+    }
 
     #[test]
     fn snapshot_names_are_zero_padded() {
         assert_eq!(snapshot_file_name(42), PathBuf::from("step_0042.vtu"));
         assert_eq!(snapshot_file_name(12345), PathBuf::from("step_12345.vtu"));
+    }
+
+    #[test]
+    fn renders_structurally_complete_vtu() -> TestResult {
+        let mesh = tiny_mesh()?;
+        let text = render_vtu(&mesh, &[1.0, 2.0], &[0.0, 0.5], &[3.0, 4.0])?;
+        assert!(text.contains("<VTKFile type=\"UnstructuredGrid\""));
+        assert!(text.contains("NumberOfPoints=\"6\" NumberOfCells=\"2\""));
+        for name in [
+            "connectivity",
+            "offsets",
+            "types",
+            "u",
+            "v",
+            "p",
+            "velocity",
+        ] {
+            assert!(text.contains(&format!("Name=\"{name}\"")), "missing {name}");
+        }
+        // Offsets end at total connectivity length; both cells are quads.
+        assert!(text.contains("\n4\n8\n"));
+        assert_eq!(text.lines().filter(|line| *line == "9").count(), 2);
+        assert!(text.trim_end().ends_with("</VTKFile>"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_mismatched_or_nonfinite_fields() -> TestResult {
+        let mesh = tiny_mesh()?;
+        assert!(matches!(
+            render_vtu(&mesh, &[1.0], &[0.0, 0.0], &[0.0, 0.0]),
+            Err(IoError::FieldMismatch(_))
+        ));
+        assert!(matches!(
+            render_vtu(&mesh, &[f64::NAN, 0.0], &[0.0, 0.0], &[0.0, 0.0]),
+            Err(IoError::FieldMismatch(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn write_vtu_round_trips_to_disk() -> TestResult {
+        let mesh = tiny_mesh()?;
+        let dir = std::env::temp_dir().join("openflow-rs-vtu-test");
+        let path = dir.join("field.vtu");
+        write_vtu(&path, &mesh, &[1.0, 2.0], &[0.0, 0.0], &[0.0, 0.0])?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(text.contains("NumberOfCells=\"2\""));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

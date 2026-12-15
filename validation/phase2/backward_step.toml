@@ -1,0 +1,46 @@
+# Backward-facing step, 1:2 sudden expansion (Phase 2 validation).
+# Step height h = 1 = inlet height; downstream height 2h.
+# Re_D = U_mean * (2h) / nu = 100 with U_mean = 1, rho = 1, mu = 0.02
+# (equivalently Re_h = U_mean * h / nu = 50). Fully developed parabolic
+# inlet (mean 1, peak 1.5) 4h upstream; pressure outlet 30h downstream.
+name = "backward-step-re100"
+solver = "steady"
+mesh_path = "backward_step.msh"
+density = 1.0
+dynamic_viscosity = 0.02
+inlet_velocity = [1.0, 0.0]
+max_iterations = 8000
+residual_tolerance = 1.0e-6
+reference_length = 1.0
+reference_velocity = 1.0
+
+[[boundaries]]
+name = "inlet"
+kind = "inlet"
+velocity = [1.0, 0.0]
+
+[boundaries.profile]
+kind = "parabolic_y"
+y_min = 1.0
+y_max = 2.0
+
+[[boundaries]]
+name = "outlet"
+kind = "pressure_outlet"
+pressure = 0.0
+
+[[boundaries]]
+name = "bottom"
+kind = "wall"
+
+[[boundaries]]
+name = "top"
+kind = "wall"
+
+[[boundaries]]
+name = "step"
+kind = "wall"
+
+[[boundaries]]
+name = "upstream_bottom"
+kind = "wall"

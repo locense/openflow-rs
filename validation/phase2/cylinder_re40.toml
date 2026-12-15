@@ -1,0 +1,41 @@
+# Flow past a circular cylinder, mirror half-domain (Phase 2 validation).
+# D = 1, U = 1, rho = 1, mu = 0.025  =>  Re_D = 40.
+# Domain x in [-15, 35], y in [0, 15] (half); symmetry on y = 0 and on the
+# far-field top; full-domain blockage D / 30. Half-domain wall force is
+# doubled for Fx/Cd; Fy cancels with its mirror image (Cl = 0 exactly).
+name = "cylinder-re40"
+solver = "steady"
+mesh_path = "cylinder_half.msh"
+density = 1.0
+dynamic_viscosity = 0.025
+inlet_velocity = [1.0, 0.0]
+max_iterations = 8000
+residual_tolerance = 1.0e-6
+# Case-specific momentum under-relaxation (shared default is 0.7):
+# 0.8 halves outer iterations on this mesh with Cd unchanged
+# (coarse-mesh check: Cd identical to 1e-4), pressure stays 0.3.
+momentum_under_relaxation = 0.8
+reference_length = 1.0
+reference_velocity = 1.0
+
+[[boundaries]]
+name = "inlet"
+kind = "inlet"
+velocity = [1.0, 0.0]
+
+[[boundaries]]
+name = "outlet"
+kind = "pressure_outlet"
+pressure = 0.0
+
+[[boundaries]]
+name = "symmetry_bottom"
+kind = "symmetry"
+
+[[boundaries]]
+name = "symmetry_top"
+kind = "symmetry"
+
+[[boundaries]]
+name = "cylinder"
+kind = "wall"

@@ -31,6 +31,10 @@ export PATH="$HOME/.cargo/bin:$PATH"   # 若 cargo 不在 PATH
 cargo test --workspace
 cargo run -p cfd-cli -- default-case
 cargo run -p cfd-cli -- validate-case case.toml
+cargo run --release -p cfd-cli -- inspect-mesh validation/phase2/cylinder_half.msh
+cargo run --release -p cfd-cli -- solve validation/phase2/cylinder_re40.toml \
+    --output /tmp/cylinder_re40.vtu --summary /tmp/cylinder_re40.json
+.venv/bin/python scripts/validate_phase2.py   # Phase 2 量化验收（约 7 分钟）
 ```
 
 Python 环境（Gmsh + Matplotlib）：
@@ -88,6 +92,35 @@ python3 -m venv .venv
 
 工程门禁：`cargo fmt --check`、`cargo clippy --workspace --all-targets
 -- -D warnings`、`cargo test --workspace` 全绿。Phase 0 环境与门禁明细见
-[`validation/phase0.json`](validation/phase0.json)。未实现功能
-（Gmsh 解析、VTU/PVD、MCP 协议层、瞬态、MRF）一律返回结构化
-`NotImplemented` 错误，不做假配置；自 Phase 2 起推进真实 Gmsh 几何验证。
+[`validation/phase0.json`](validation/phase0.json)。
+
+**Phase 2 已验收（`v0.4.1`，2026-12-15）**：真实 Gmsh 稳态几何落地：
+
+- `cfd-io` 实现 Gmsh `.msh` 4.1 ASCII 解析（节点、Tri3/Quad4、Physical
+  命名、entity 映射；物理曲线→边界 patch、物理曲面→cell_zones，为
+  Phase 5 多区域 MRF 预留；二进制/不支持单元类型结构化报错）与稳态
+  VTU 写出（ParaView 可读，cell data `u/v/p/velocity`）；`.pvd` 仍为
+  Phase 4 的结构化 `NotImplemented`。
+- `CaseDefinition` 新增 per-patch 边界赋值（wall/inlet/pressure_outlet/
+  symmetry、抛物线入口剖面、参考长度/速度），CLI 与 MCP 共用；未赋值
+  patch 按名称推断。CLI 新增 `inspect-mesh` 与 `solve`（case.toml/JSON +
+  `.msh` → JSON summary + VTU）。
+- 算例固化于 `validation/phase2/`（case.toml + 代表性 `.msh` 入库，
+  共约 2.4 MB；`scripts/generate_phase2_meshes.py` 用 Gmsh Python API
+  可复现生成，`scripts/validate_phase2.py` 全量验收）。
+
+量化验收（明细见 [`validation/phase2.json`](validation/phase2.json)，
+图 `figures/phase2_backward_step.png`、`figures/phase2_cylinder.png`；
+三算例残差均 <1e-6、出口回流面均为 0、质量相对不平衡 ≤2.3e-9）：
+
+| 算例 | 网格 | 结果 | 门禁/参考 |
+|---|---|---|---|
+| 后台阶 1:2，`Re_D=U_mean·2h/ν=100`（`Re_h=50`），抛物线入口 | 20,160 Quad4 | `xr/h=2.904`（下壁 τw 变号），1064 步 | [2.85, 3.2]；Erturk 2.922 |
+| 圆柱镜像半域 Re=20（阻塞比 D/30） | 22,349 Tri3 | `Cd=2.096`（压 1.261+粘 0.835），`Lw/D=0.948`，1689 步 | Cd [2.00, 2.15]，Lw/D [0.90, 0.95]；Dennis & Chang 2.05/0.94 |
+| 圆柱镜像半域 Re=40 | 22,349 Tri3 | `Cd=1.560`（压 1.022+粘 0.538），`Cl=0`（镜像对称精确），`Lw/D=2.307`，1172 步 | Cd [1.50, 1.61]，Lw/D [2.20, 2.35]；Dennis & Chang 1.52/2.35 |
+
+口径说明：`Lw` 自圆柱后缘（`x=D/2`）量至中心线 `u=0` 交点；半域
+`Fx` 加倍得全圆柱阻力，半域 `Fy` 与镜像相消故 `Cl=0`。圆柱算例
+case 级动量松弛 0.8（共享默认 0.7，粗网格核查 Cd 不变、迭代近半）。
+未实现功能（MCP 协议层、瞬态 PIMPLE、MRF、`.pvd`）一律返回结构化
+`NotImplemented` 错误，不做假配置；自 Phase 3 起推进 MCP 闭环。

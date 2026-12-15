@@ -56,6 +56,104 @@ impl Default for MrfSettings {
     }
 }
 
+/// Kind of boundary condition assigned to a named mesh patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryKind {
+    /// No-slip / moving wall.
+    #[default]
+    Wall,
+    /// Velocity inlet.
+    Inlet,
+    /// Pressure outlet (with `inletOutlet` backflow stabilisation).
+    PressureOutlet,
+    /// Symmetry plane.
+    Symmetry,
+}
+
+/// Spatial profile of an inlet patch velocity.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InletProfileKind {
+    /// Uniform velocity over the patch.
+    #[default]
+    Uniform,
+    /// Fully developed parabolic profile across `y in [y_min, y_max]`.
+    /// The patch velocity is the *mean* velocity; the centreline peak is
+    /// 1.5x the mean (plane-channel Poiseuille profile).
+    ParabolicY {
+        /// Lower wall coordinate.
+        y_min: f64,
+        /// Upper wall coordinate.
+        y_max: f64,
+    },
+    /// Fully developed parabolic profile across `x in [x_min, x_max]`
+    /// (patch velocity is the mean; peak is 1.5x).
+    ParabolicX {
+        /// Lower wall coordinate.
+        x_min: f64,
+        /// Upper wall coordinate.
+        x_max: f64,
+    },
+}
+
+/// Boundary condition assignment for one named mesh patch (Gmsh physical
+/// curve name). Patches not listed in a case fall back to name-based
+/// inference in `cfd-io` (`inlet`/`outlet`/`symmetry`, otherwise wall).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoundaryPatchDefinition {
+    /// Patch (physical curve) name in the mesh.
+    pub name: String,
+    /// Boundary condition kind.
+    pub kind: BoundaryKind,
+    /// Wall velocity, or inlet mean velocity `[u, v]`.
+    pub velocity: [f64; 2],
+    /// Static pressure (pressure outlet only).
+    pub pressure: f64,
+    /// Inlet spatial profile (inlet only).
+    pub profile: InletProfileKind,
+}
+
+impl Default for BoundaryPatchDefinition {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: BoundaryKind::Wall,
+            velocity: [0.0, 0.0],
+            pressure: 0.0,
+            profile: InletProfileKind::Uniform,
+        }
+    }
+}
+
+impl BoundaryPatchDefinition {
+    /// Velocity prescribed at a point on this patch (wall velocity, or the
+    /// inlet profile evaluated at the point).
+    pub fn velocity_at(&self, point: [f64; 2]) -> [f64; 2] {
+        let factor = match self.profile {
+            InletProfileKind::Uniform => 1.0,
+            InletProfileKind::ParabolicY { y_min, y_max } => {
+                parabolic_factor(point[1], y_min, y_max)
+            }
+            InletProfileKind::ParabolicX { x_min, x_max } => {
+                parabolic_factor(point[0], x_min, x_max)
+            }
+        };
+        [self.velocity[0] * factor, self.velocity[1] * factor]
+    }
+}
+
+/// `6 * eta * (1 - eta)` with `eta` clamped to `[0, 1]`: unit mean,
+/// peak 1.5 at the centreline.
+fn parabolic_factor(coord: f64, lo: f64, hi: f64) -> f64 {
+    if hi <= lo {
+        return 0.0;
+    }
+    let eta = ((coord - lo) / (hi - lo)).clamp(0.0, 1.0);
+    6.0 * eta * (1.0 - eta)
+}
+
 /// Declarative definition of one simulation case (`case.toml` / JSON).
 ///
 /// Defaults encode validated project choices, notably:
@@ -104,6 +202,16 @@ pub struct CaseDefinition {
     /// Optional MRF rotating-zone settings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mrf: Option<MrfSettings>,
+    /// Per-patch boundary condition assignments (mesh cases). Empty means
+    /// name-based inference (`inlet`/`outlet`/`symmetry`, otherwise wall).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundaries: Vec<BoundaryPatchDefinition>,
+    /// Reference length for force coefficients (e.g. cylinder diameter).
+    pub reference_length: f64,
+    /// Reference velocity for force coefficients and residual
+    /// normalisation. `None` means the inlet velocity magnitude.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_velocity: Option<f64>,
 }
 
 impl Default for CaseDefinition {
@@ -126,6 +234,9 @@ impl Default for CaseDefinition {
             time_step: None,
             end_time: None,
             mrf: None,
+            boundaries: Vec::new(),
+            reference_length: 1.0,
+            reference_velocity: None,
         }
     }
 }
@@ -146,6 +257,25 @@ impl CaseDefinition {
             SolverKind::Steady => 5.0,
             SolverKind::Transient => 1.0,
         })
+    }
+
+    /// Boundary assignment for the named patch, if explicitly configured.
+    pub fn boundary(&self, name: &str) -> Option<&BoundaryPatchDefinition> {
+        self.boundaries.iter().find(|b| b.name == name)
+    }
+
+    /// Effective reference velocity: the explicit value, otherwise the
+    /// inlet velocity magnitude (falling back to 1.0 for a zero inlet).
+    pub fn effective_reference_velocity(&self) -> f64 {
+        if let Some(u) = self.reference_velocity {
+            return u;
+        }
+        let mag = (self.inlet_velocity[0].powi(2) + self.inlet_velocity[1].powi(2)).sqrt();
+        if mag > 0.0 {
+            mag
+        } else {
+            1.0
+        }
     }
 
     /// Fill in auto defaults (currently `limiter_k`) so a serialised case is
@@ -229,6 +359,53 @@ impl CaseDefinition {
             }
         }
 
+        positive("reference_length", self.reference_length)?;
+        if let Some(u) = self.reference_velocity {
+            positive("reference_velocity", u)?;
+        }
+        for (i, b) in self.boundaries.iter().enumerate() {
+            if b.name.trim().is_empty() {
+                return Err(CoreError::invalid_case(
+                    "boundaries.name",
+                    "must not be empty",
+                ));
+            }
+            if self.boundaries[..i]
+                .iter()
+                .any(|other| other.name == b.name)
+            {
+                return Err(CoreError::invalid_case(
+                    "boundaries.name",
+                    format!("duplicate boundary assignment for patch `{}`", b.name),
+                ));
+            }
+            if !b.velocity.iter().all(|v| v.is_finite()) || !b.pressure.is_finite() {
+                return Err(CoreError::invalid_case(
+                    "boundaries",
+                    format!("patch `{}` has non-finite velocity/pressure", b.name),
+                ));
+            }
+            let range = match b.profile {
+                InletProfileKind::Uniform => None,
+                InletProfileKind::ParabolicY { y_min, y_max } => Some((y_min, y_max)),
+                InletProfileKind::ParabolicX { x_min, x_max } => Some((x_min, x_max)),
+            };
+            if let Some((lo, hi)) = range {
+                if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+                    return Err(CoreError::invalid_case(
+                        "boundaries.profile",
+                        format!("patch `{}` parabolic range must satisfy hi > lo", b.name),
+                    ));
+                }
+                if b.kind != BoundaryKind::Inlet {
+                    return Err(CoreError::invalid_case(
+                        "boundaries.profile",
+                        format!("patch `{}`: parabolic profile is inlet-only", b.name),
+                    ));
+                }
+            }
+        }
+
         if let Some(mrf) = &self.mrf {
             if mrf.zone_name.trim().is_empty() {
                 return Err(CoreError::invalid_case(
@@ -281,6 +458,29 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parabolic_inlet_profile_has_unit_mean_and_peak_1p5() {
+        let patch = BoundaryPatchDefinition {
+            name: "inlet".to_owned(),
+            kind: BoundaryKind::Inlet,
+            velocity: [2.0, 0.0],
+            profile: InletProfileKind::ParabolicY {
+                y_min: 1.0,
+                y_max: 2.0,
+            },
+            ..BoundaryPatchDefinition::default()
+        };
+        assert!(patch.velocity_at([0.0, 1.0])[0].abs() < 1.0e-15);
+        assert!((patch.velocity_at([0.0, 1.5])[0] - 3.0).abs() < 1.0e-15);
+        // Numerical mean over the inlet height equals the mean velocity.
+        let n = 10_000;
+        let mean: f64 = (0..n)
+            .map(|i| patch.velocity_at([0.0, 1.0 + (i as f64 + 0.5) / n as f64])[0])
+            .sum::<f64>()
+            / n as f64;
+        assert!((mean - 2.0).abs() < 1.0e-6, "mean {mean}");
     }
 
     #[test]
