@@ -16,7 +16,7 @@ pub enum SolverKind {
     /// Steady SIMPLE (Phase 1).
     #[default]
     Steady,
-    /// Transient PIMPLE (Phase 4).
+    /// Transient PIMPLE (BDF1/BDF2, Phase 4).
     Transient,
 }
 
@@ -187,7 +187,8 @@ pub struct CaseDefinition {
     /// cases, 1.0 for transient cases (see [`CaseDefinition::effective_limiter_k`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limiter_k: Option<f64>,
-    /// Maximum outer iterations (steady) or PIMPLE outer iterations per step.
+    /// Maximum outer iterations (steady total, or PIMPLE outer
+    /// iterations per time step for transient cases).
     pub max_iterations: u64,
     /// Normalised-residual convergence target (mesh-refinement independent).
     pub residual_tolerance: f64,
@@ -199,6 +200,19 @@ pub struct CaseDefinition {
     /// End time [s] (required for transient cases).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_time: Option<f64>,
+    /// Snapshot interval [s] for transient cases (`None` = no snapshots;
+    /// snapshots at t=0, every interval rounded to whole steps, and the
+    /// final step, exported as `.pvd` + `step_XXXX.vtu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_interval: Option<f64>,
+    /// Wall patch whose force history `(t, Fx, Fy, Cd, Cl)` is recorded
+    /// every time step (`None` = first wall patch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_patch: Option<String>,
+    /// Initial velocity `[u, v]` (`None` = inlet velocity). A transverse
+    /// component is a clean way to seed asymmetric wake development.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_velocity: Option<[f64; 2]>,
     /// Optional MRF rotating-zone settings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mrf: Option<MrfSettings>,
@@ -233,6 +247,9 @@ impl Default for CaseDefinition {
             time_scheme: TimeScheme::Bdf2,
             time_step: None,
             end_time: None,
+            snapshot_interval: None,
+            force_patch: None,
+            initial_velocity: None,
             mrf: None,
             boundaries: Vec::new(),
             reference_length: 1.0,
@@ -359,6 +376,25 @@ impl CaseDefinition {
             }
         }
 
+        if let Some(interval) = self.snapshot_interval {
+            positive("snapshot_interval", interval)?;
+        }
+        if let Some(name) = &self.force_patch {
+            if name.trim().is_empty() {
+                return Err(CoreError::invalid_case(
+                    "force_patch",
+                    "must not be empty when set",
+                ));
+            }
+        }
+        if let Some(initial) = self.initial_velocity {
+            if !initial.iter().all(|value| value.is_finite()) {
+                return Err(CoreError::invalid_case(
+                    "initial_velocity",
+                    "components must be finite",
+                ));
+            }
+        }
         positive("reference_length", self.reference_length)?;
         if let Some(u) = self.reference_velocity {
             positive("reference_velocity", u)?;

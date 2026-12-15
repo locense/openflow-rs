@@ -1,10 +1,9 @@
 //! VTK/VTU field output and ParaView `.pvd` time-series export.
 //!
-//! Phase 2 delivers real steady VTU writing (ASCII XML unstructured grid,
-//! readable by ParaView): points, Tri3/Quad4 connectivity, and cell data
-//! `u`, `v`, `p` plus the `velocity` vector. The `.pvd` time-series
-//! collection lands in Phase 4 with transient snapshots and returns a
-//! structured [`IoError::NotImplemented`] until then.
+//! Steady VTU writing (ASCII XML unstructured grid, readable by
+//! ParaView): points, Tri3/Quad4 connectivity, and cell data `u`, `v`,
+//! `p` plus the `velocity` vector. Phase 4 adds the `.pvd` collection
+//! referencing transient `step_XXXX.vtu` snapshots with their timesteps.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -242,12 +241,80 @@ pub fn write_vtk_legacy(
     })
 }
 
-/// Write a ParaView `.pvd` time-series collection. Not implemented until
-/// Phase 4 (transient PIMPLE snapshots).
-pub fn write_pvd(_path: &Path) -> IoResult<()> {
-    Err(IoError::NotImplemented {
-        feature: "ParaView .pvd time-series export",
-        phase: "Phase 4",
+/// One entry of a ParaView `.pvd` time-series collection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PvdEntry {
+    /// Physical time of the snapshot.
+    pub timestep: f64,
+    /// Snapshot file name/path relative to the `.pvd` file
+    /// (conventionally `step_XXXX.vtu` or `snapshots/step_XXXX.vtu`).
+    pub file: String,
+}
+
+/// Render a ParaView `.pvd` collection as XML text.
+///
+/// Entries must be non-empty, have finite strictly increasing timesteps
+/// and non-empty file names; violations are structured errors rather
+/// than a silently broken collection.
+pub fn render_pvd(entries: &[PvdEntry]) -> IoResult<String> {
+    if entries.is_empty() {
+        return Err(IoError::FieldMismatch(
+            "pvd collection needs at least one snapshot entry".to_owned(),
+        ));
+    }
+    for (i, entry) in entries.iter().enumerate() {
+        if !entry.timestep.is_finite() {
+            return Err(IoError::FieldMismatch(format!(
+                "pvd entry {i} has non-finite timestep {}",
+                entry.timestep
+            )));
+        }
+        if entry.file.trim().is_empty() {
+            return Err(IoError::FieldMismatch(format!(
+                "pvd entry {i} has an empty file name"
+            )));
+        }
+        if i > 0 && entry.timestep <= entries[i - 1].timestep {
+            return Err(IoError::FieldMismatch(format!(
+                "pvd timesteps must strictly increase ({} then {})",
+                entries[i - 1].timestep,
+                entry.timestep
+            )));
+        }
+    }
+    let mut out = String::new();
+    out.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n\
+         <Collection>\n",
+    );
+    for entry in entries {
+        let _ = writeln!(
+            out,
+            "<DataSet timestep=\"{:.17e}\" group=\"\" part=\"0\" file=\"{}\"/>",
+            entry.timestep,
+            xml_escape(&entry.file)
+        );
+    }
+    out.push_str("</Collection>\n</VTKFile>\n");
+    Ok(out)
+}
+
+/// Write a ParaView `.pvd` time-series collection referencing snapshot
+/// VTU files (see [`render_pvd`] for validation).
+pub fn write_pvd(path: &Path, entries: &[PvdEntry]) -> IoResult<()> {
+    let text = render_pvd(entries)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| IoError::Fs {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    std::fs::write(path, text).map_err(|source| IoError::Fs {
+        path: path.to_path_buf(),
+        source,
     })
 }
 
@@ -329,5 +396,55 @@ mod tests {
         assert!(text.contains("NumberOfCells=\"2\""));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+    #[test]
+    fn renders_structurally_complete_pvd() -> TestResult {
+        let entries = vec![
+            PvdEntry {
+                timestep: 0.0,
+                file: "step_0000.vtu".to_owned(),
+            },
+            PvdEntry {
+                timestep: 0.5,
+                file: "snapshots/step_0010.vtu".to_owned(),
+            },
+            PvdEntry {
+                timestep: 1.0,
+                file: "snapshots/step_0020.vtu".to_owned(),
+            },
+        ];
+        let text = render_pvd(&entries)?;
+        assert!(text.contains("<VTKFile type=\"Collection\""));
+        assert_eq!(text.matches("<DataSet ").count(), 3);
+        assert!(text.contains("file=\"snapshots/step_0010.vtu\""));
+        assert!(text.trim_end().ends_with("</VTKFile>"));
+        // Write + read back.
+        let dir = std::env::temp_dir().join("openflow-rs-pvd-test");
+        let path = dir.join("result.pvd");
+        write_pvd(&path, &entries)?;
+        assert_eq!(std::fs::read_to_string(&path)?, text);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pvd_rejects_empty_or_nonincreasing_entries() {
+        assert!(render_pvd(&[]).is_err());
+        let bad = vec![
+            PvdEntry {
+                timestep: 1.0,
+                file: "a.vtu".to_owned(),
+            },
+            PvdEntry {
+                timestep: 1.0,
+                file: "b.vtu".to_owned(),
+            },
+        ];
+        assert!(matches!(render_pvd(&bad), Err(IoError::FieldMismatch(_))));
+        let nan = vec![PvdEntry {
+            timestep: f64::NAN,
+            file: "a.vtu".to_owned(),
+        }];
+        assert!(render_pvd(&nan).is_err());
     }
 }

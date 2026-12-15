@@ -38,6 +38,9 @@ cargo run --release -p cfd-cli -- solve validation/phase2/cylinder_re40.toml \
 cargo build --release -p cfd-mcp              # MCP 服务端 binary
 ./target/release/cfd-mcp                      # stdio MCP（stdout 只输出 JSON-RPC）
 .venv/bin/python scripts/validate_phase3.py   # Phase 3 MCP E2E 验收
+.venv/bin/python scripts/validate_phase4.py   # Phase 4 瞬态验收（Couette 阶数 + 卡门 t*=150 + MCP E2E，约 29 分钟）
+cargo run --release -p cfd-cli -- solve validation/phase4/karman_re100.toml \
+    --output-dir /tmp/karman-out   # 瞬态 PIMPLE：snapshots/ + result.pvd + force_history.json
 ```
 
 MCP 服务端配置（环境变量）：`OPENFLOW_CASES_DIR`（算例根目录，默认
@@ -48,10 +51,10 @@ MCP 服务端配置（环境变量）：`OPENFLOW_CASES_DIR`（算例根目录�
 （channel/backward_step/cylinder/impeller/custom_geo）、`inspect_mesh`、
 `create_or_update_case`、`start_simulation`（异步 + `timeout_seconds` +
 取消 + `notifications/progress`）、`get_case_status`、`cancel_simulation`、
-`list_cases`、`query_wall_forces`、`query_wall_torque`、`sample_line`、
-`get_centerline_profile`、`export_case_result`（VTU/VTK；PVD 为 Phase 4）、
+`list_cases`、`query_wall_forces`（瞬态含力时程）、`query_wall_torque`、`sample_line`、
+`get_centerline_profile`、`export_case_result`（VTU/VTK/PVD 快照序列）、
 `render_case_result`（velocity/pressure/streamlines/residuals/centerline/
-vorticity，支持 `xlim`/`ylim`；force_history/animation 为 Phase 4）。
+vorticity/force_history/animation GIF，支持 `xlim`/`ylim`）。
 
 Python 环境（Gmsh + Matplotlib）：
 
@@ -156,7 +159,8 @@ case 级动量松弛 0.8（共享默认 0.7，粗网格核查 Cd 不变、迭代
   不阻塞；带 `progressToken` 时推送 `notifications/progress`。
 - 13 个工具真实实现（稳态范围）：网格模板 channel/backward_step/
   cylinder/impeller（叶轮为真实几何网格：hub 眼入口、外缘出口、径向
-  叶片，MRF 求解属 Phase 5）+ custom_geo；后处理
+  叶片，MRF 求解属 Phase 5；cylinder 支持 `full_domain=true` 全域
+  涡街网格）+ custom_geo；后处理
   wall forces/torque（含 `-mu*omega` 修正）、sample_line、
   centerline（最近单元 LSQ 重构采样）；导出 VTU/legacy VTK（PVD 为
   Phase 4 结构化报错）；matplotlib 无头出图 velocity/pressure（1%–99%
@@ -191,3 +195,85 @@ case 级动量松弛 0.8（共享默认 0.7，粗网格核查 Cd 不变、迭代
 -- -D warnings`、`cargo test --workspace`（65 个测试）全绿。依赖说明：
 rmcp 3.14 要求 Rust ≥1.88、schemars 1.x，workspace `rust-version`
 相应提升至 1.88。
+
+**Phase 4 已验收（`v0.6.0`，2026-12-15）**：瞬态 PIMPLE 与卡门涡街落地：
+
+- `cfd-core` 新增 `transient.rs`：每时间步外迭代的 PIMPLE，复用稳态
+  组装与 IC(0)+PCG（core 零 I/O、预分配工作区、热循环零分配）；
+  BackwardEuler（BDF1）与 BDF2（默认 BDF2、第 1 步自动 BDF1 启动），
+  瞬态默认 `limiter_k=1.0`；时间一致 Rhie-Chow（Choi 1999）：动量对角
+  含 `rho*V_P/dt`（BDF2 为 `1.5*rho*V_P/dt`），面通量补齐
+  `(rho*d_f/dt)*(b1*delta^n - b2*delta^{n-1})` 修正（`delta` 为旧步
+  面通量与单元插值速度通量之差），消除解对 `dt` 的伪依赖；固定 `dt`
+  （要求 `end_time/dt` 为整数以保持 BDF 系数精确）、每步最大 CFL 监控、
+  每步壁面力时程 `(t, Fx, Fy, Cd, Cl)`、按间隔快照回调（core 只回调，
+  落盘在 io/cli/mcp 层）、取消/进度经 `SolveControl`；出口
+  `inletOutlet` 回流稳定化在瞬态同样生效并统计回流面。
+- `cfd-io` 实现真实 ParaView `.pvd` 集合 + `step_XXXX.vtu` 快照序列
+  （结构校验：条目非空、时刻严格递增、XML 转义）；CLI `solve` 支持
+  瞬态 case（`--output-dir` 写 `snapshots/` + `result.pvd` +
+  `force_history.json` + JSON summary）；MCP 接入瞬态（共用
+  `CaseDefinition` 默认值，`time_step`/`end_time`/`snapshot_interval`/
+  `force_patch`/`initial_velocity` 真实生效），`export_case_result`
+  支持 PVD，`render_case_result` 新增 `force_history` 与 `animation`
+  GIF（matplotlib 子进程 180 s 超时、结构化错误；涡量对称 `RdBu_r`
+  截断并在色标注明）；cylinder 网格模板新增 `full_domain=true` 全域
+  涡街网格（默认仍为镜像半域）。MCP stdout 纯 JSON-RPC 不变。
+- 算例固化于 `validation/phase4/`（`karman_re100.toml` + 全域圆柱
+  `.msh` 约 1.1 MB；`scripts/generate_phase4_mesh.py` 可复现生成，
+  `scripts/validate_phase4.py` 全量验收约 29 分钟，快照 `.vtu` 序列
+  只落 `cases/` 不入库，代表性 GIF 入 `figures/`）。
+
+量化验收（明细见 [`validation/phase4.json`](validation/phase4.json)，
+图 `figures/phase4_couette_order.png`、
+`figures/phase4_karman_force_history.png`、
+`figures/phase4_karman_vorticity.png`、`figures/phase4_karman.gif`）：
+
+启动 Couette 时间收敛阶（单列 1×320 网格，`nu=0.1`，`H=U=1`，
+`t=1` 与解析 Fourier 级数对比；`ny=320` 使空间误差远小于时间误差，
+BDF2 最小 `dt` 点已触空间误差地板故拟合取 `dt>=0.0125` 并如实报告
+全点拟合 1.912；每步外迭代收敛）：
+
+| 格式 | dt = 0.1 / 0.05 / 0.025 / 0.0125 / 0.00625 的 L2 误差 | 拟合阶 | 门禁 |
+|---|---|---|---|
+| BDF1 | 8.70e-3 / 4.39e-3 / 2.20e-3 / 1.11e-3 / 5.54e-4 | **0.993** | ≈1 |
+| BDF2 | 9.27e-4 / 2.13e-4 / 5.24e-5 / 1.40e-5 / 4.79e-6 | **2.016** | ≈2 |
+
+非对称圆柱 Re=100 卡门涡街（全域非半域，`D=U=rho=1`、`mu=0.01`，
+域 `x∈[-15,35], y∈[-15,15]`，阻塞比 D/30，上下对称远场；初始均匀
+来流 + 圆柱下游局部横向扰动 `v=0.2*exp(-((x-1.5)^2+y^2)/0.5)` 播种
+非对称尾迹；24,768 Tri3，surface/near/wake 尺寸 0.02/0.05/0.1，
+最大非正交角 31.7°；BDF2 `dt=0.05`，3000 步至 `t*=150`，统计窗口
+`t*∈[120,150]`，Cl 过零测周期并以 FFT 交叉核对；运行 1650 s，
+外迭代 7.36/步且 3000 步全部外收敛，`CFLmax=13.48`）：
+
+| 量 | 实测 | 门禁 |
+|---|---|---|
+| Strouhal `St`（Cl 上行过零，4 周期，周期 6.069±0.0004；FFT 0.1652） | **0.1648** | [0.162, 0.175] |
+| 平均 `Cd`（窗口内 1.346–1.365） | **1.3551** | [1.32, 1.45] |
+| `Cl` 幅值 `(max-min)/2`（峰值 0.3305） | **0.3301** | [0.30, 0.38] |
+| 出口回流（34 个出口面） | 窗口及全程回流面 **0**；最大单步 `|ΔCd|=0.0011`、`|ΔCl|=0.0172`，无反灌突刺 | 无突刺 |
+| 质量相对不平衡 | 2.3e-7 | — |
+
+口径与经验（实测敏感性，如实记录）：外迭代收敛程度是脱涡频率的
+主导误差源——残差 1e-5（alpha 0.7/0.3）时 `St=0.1479` 未达标，
+收紧至 1e-6 后 `St=0.1648`，1e-7 续算 `St=0.1663`；而
+`limiter_k` 1→5、`dt` 0.05→0.025（残差 1e-5 下）对 `St` 影响
+<0.005，细化网格（44,850 单元）幅值饱和更慢。故卡门算例 case 级
+设置残差 1e-6 + alpha 0.8/0.4（共享默认仍为 0.7/0.3；0.85/0.5 在
+脉冲启动段停滞）。GIF 为统计窗口 31 帧涡量动画
+（`figures/phase4_karman.gif`，1,667,220 B，对称截断 ±10.3）。
+
+瞬态 MCP E2E（真实 stdio JSON-RPC，与长时卡门验证分开的缩短小算例：
+全域粗网格 9,828 Tri3，BDF2 `dt=0.05` 至 `t=5`，快照间隔 0.5）：
+generate_mesh(full_domain) → create 瞬态 case → start（6 条进度通知，
+7.7 s 完成，状态轮询最大 5.1 ms）→ query_wall_forces（含 101 点力
+时程）→ render force_history PNG 45,798 B、vorticity PNG 105,896 B
+（对称截断 ±7.44 注明）、animation GIF 369,052 B/11 帧 → export
+PVD 1,169 B/11 快照且引用 `snapshots/step_0100.vtu`；stdout 30 行
+逐行断言合法 JSON-RPC。
+
+工程门禁：`cargo fmt --check`、`cargo clippy --workspace --all-targets
+-- -D warnings`、`cargo test --workspace`（74 个测试，含 BDF 系数、
+Choi delta、PVD 结构、力时程/CFL/快照/取消等新增测试）全绿。
+MRF 仍为 Phase 5 结构化 `not_implemented`。

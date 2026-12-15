@@ -6,8 +6,9 @@
 //! the caption; optional `xlim`/`ylim` zoom is supported. Field data is
 //! exported from Rust as JSON (cell-centred values + triangulated cells)
 //! and plotted with `tripcolor` / `streamplot` in the subprocess.
-//! `force_history` and `animation` need transient data and return a
-//! structured Phase 4 error for steady cases.
+//! `force_history` (Cd/Cl time series) and `animation` (vorticity GIF
+//! over stored snapshots, symmetric `RdBu_r` clipping) need transient
+//! data and return a structured error for steady cases.
 
 use std::path::{Path, PathBuf};
 
@@ -38,9 +39,9 @@ pub enum RenderKind {
     Centerline,
     /// Vorticity (symmetric RdBu_r clipping).
     Vorticity,
-    /// Wall-force time history (transient, Phase 4).
+    /// Wall-force time history (transient cases).
     ForceHistory,
-    /// Animated GIF (transient, Phase 4).
+    /// Animated vorticity GIF over snapshots (transient cases).
     Animation,
 }
 
@@ -118,7 +119,8 @@ pub struct RenderCaseParams {
     /// velocity / pressure / streamlines / residuals / centerline /
     /// vorticity / force_history / animation.
     pub kind: String,
-    /// Explicit output PNG path (default `<case work_dir>/render_<kind>.png`).
+    /// Explicit output path (default `<case work_dir>/render_<kind>.png`,
+    /// or `.gif` for animation).
     #[serde(default)]
     pub output_path: Option<String>,
     /// Optional x-axis limits `[min, max]` for local zoom.
@@ -228,7 +230,8 @@ fn validate_limits(name: &str, limits: Option<[f64; 2]>) -> McpResult<()> {
     }
 }
 
-/// Render a completed case to PNG via matplotlib (blocking).
+/// Render a completed case via matplotlib (blocking): PNG, or GIF for
+/// the animation kind.
 pub fn render_case_blocking(
     config: &McpConfig,
     record: &CaseRecord,
@@ -240,15 +243,6 @@ pub fn render_case_blocking(
             params.kind
         ))
     })?;
-    if matches!(kind, RenderKind::ForceHistory | RenderKind::Animation) {
-        return Err(McpError::NotImplemented {
-            feature: match kind {
-                RenderKind::ForceHistory => "force_history render (transient data)",
-                _ => "animation GIF render (transient data)",
-            },
-            phase: "Phase 4",
-        });
-    }
     validate_limits("xlim", params.xlim)?;
     validate_limits("ylim", params.ylim)?;
     let clip = ClipOptions {
@@ -263,7 +257,15 @@ pub fn render_case_blocking(
 
     let output_path: PathBuf = match &params.output_path {
         Some(path) => PathBuf::from(path),
-        None => record.work_dir.join(format!("render_{}.png", kind.name())),
+        None => record.work_dir.join(format!(
+            "render_{}.{}",
+            kind.name(),
+            if kind == RenderKind::Animation {
+                "gif"
+            } else {
+                "png"
+            }
+        )),
     };
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -317,7 +319,65 @@ pub fn render_case_blocking(
         "bounds": {"min": bounds_min, "max": bounds_max},
     });
     match kind {
+        RenderKind::ForceHistory => {
+            let transient = data.transient.as_ref().ok_or_else(|| {
+                McpError::InvalidConfig(
+                    "force_history render needs a transient case with recorded force history"
+                        .to_owned(),
+                )
+            })?;
+            if transient.force_history.is_empty() {
+                return Err(McpError::InvalidConfig(
+                    "force_history render: case recorded no force history (no wall patch)"
+                        .to_owned(),
+                ));
+            }
+            payload["force_patch"] = json!(transient.force_patch);
+            payload["force_history"] = json!(transient
+                .force_history
+                .iter()
+                .map(|sample| json!({
+                    "step": sample.step,
+                    "time": sample.time,
+                    "fx": sample.fx,
+                    "fy": sample.fy,
+                    "cd": sample.cd,
+                    "cl": sample.cl,
+                }))
+                .collect::<Vec<_>>());
+        }
+        RenderKind::Animation => {
+            let transient = data.transient.as_ref().ok_or_else(|| {
+                McpError::InvalidConfig(
+                    "animation render needs a transient case with snapshots                      (set snapshot_interval on the case)"
+                        .to_owned(),
+                )
+            })?;
+            if transient.snapshots.len() < 2 {
+                return Err(McpError::InvalidConfig(format!(
+                    "animation render needs at least 2 snapshots, case has {}                      (set a smaller snapshot_interval)",
+                    transient.snapshots.len()
+                )));
+            }
+            payload["nodes"] = json!(mesh.nodes());
+            payload["triangles"] = json!(triangles);
+            payload["triangle_cell"] = json!(triangle_cell);
+            let mut frames = Vec::with_capacity(transient.snapshots.len());
+            for snapshot in &transient.snapshots {
+                frames.push(json!({
+                    "step": snapshot.step,
+                    "time": snapshot.time,
+                    "vorticity": cell_vorticity(mesh, &snapshot.u, &snapshot.v, &snapshot.p)?,
+                }));
+            }
+            payload["frames"] = json!(frames);
+        }
         RenderKind::Residuals => {
+            payload["residual_xlabel"] = json!(if data.transient.is_some() {
+                "time step"
+            } else {
+                "outer iteration"
+            });
             payload["residuals"] = json!(result
                 .residual_history
                 .iter()
@@ -397,6 +457,7 @@ pub fn render_case_blocking(
         "width_px": stats.get("width_px"),
         "height_px": stats.get("height_px"),
         "clip": stats.get("clip"),
+        "frames": stats.get("frames"),
         "xlim": params.xlim,
         "ylim": params.ylim,
     }))
@@ -404,7 +465,15 @@ pub fn render_case_blocking(
 
 /// Default render output path helper (for tests/docs).
 pub fn default_render_path(work_dir: &Path, kind: RenderKind) -> PathBuf {
-    work_dir.join(format!("render_{}.png", kind.name()))
+    work_dir.join(format!(
+        "render_{}.{}",
+        kind.name(),
+        if kind == RenderKind::Animation {
+            "gif"
+        } else {
+            "png"
+        }
+    ))
 }
 
 /// Embedded matplotlib script. Contract: argv[1] = render-data JSON path;
@@ -429,18 +498,91 @@ except Exception as err:
     fail("matplotlib_import_failed", err)
 
 
+def render_animation(data):
+    """Vorticity GIF over snapshots: symmetric RdBu_r clip across frames."""
+    from matplotlib.animation import FuncAnimation, PillowWriter
+
+    nodes = np.array(data["nodes"], dtype=float)
+    triangles = np.array(data["triangles"], dtype=int)
+    tri_cell = np.array(data["triangle_cell"], dtype=int)
+    triang = mtri.Triangulation(nodes[:, 0], nodes[:, 1], triangles)
+    frames = data["frames"]
+    hi_pct = float(data["clip_upper_percentile"])
+    all_values = np.concatenate(
+        [np.abs(np.array(frame["vorticity"], dtype=float)) for frame in frames]
+    )
+    bound = float(np.percentile(all_values, hi_pct))
+    if bound <= 0.0:
+        bound = 1.0
+    fig, ax = plt.subplots(figsize=(10, 6), dpi=110)
+    first = np.array(frames[0]["vorticity"], dtype=float)[tri_cell]
+    plot = ax.tripcolor(
+        triang, facecolors=first, cmap="RdBu_r", vmin=-bound, vmax=bound,
+        shading="flat",
+    )
+    fig.colorbar(
+        plot, ax=ax,
+        label="vorticity omega_z (symmetric clip +/-%g, %.0f%% percentile)"
+        % (bound, hi_pct),
+    )
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    ax.set_aspect("equal", adjustable="box")
+    if data.get("xlim"):
+        ax.set_xlim(data["xlim"])
+    if data.get("ylim"):
+        ax.set_ylim(data["ylim"])
+    title = ax.set_title(
+        "%s t = %g" % (data["title"], frames[0]["time"])
+    )
+    fig.tight_layout()
+
+    def update(index):
+        values = np.array(frames[index]["vorticity"], dtype=float)[tri_cell]
+        plot.set_array(values)
+        title.set_text("%s t = %g" % (data["title"], frames[index]["time"]))
+        return plot, title
+
+    animation = FuncAnimation(
+        fig, update, frames=len(frames), interval=120, blit=False
+    )
+    animation.save(data["output_path"], writer=PillowWriter(fps=8))
+    width, height = fig.canvas.get_width_height()
+    print(json.dumps({
+        "width_px": int(width), "height_px": int(height),
+        "frames": len(frames),
+        "clip": {"vmin": -bound, "vmax": bound, "symmetric": True,
+                 "upper_percentile": hi_pct},
+    }))
+
+
+
 def main():
     with open(sys.argv[1]) as handle:
         data = json.load(handle)
     kind = data["kind"]
+    if kind == "animation":
+        render_animation(data)
+        return
     fig, ax = plt.subplots(figsize=(10, 6), dpi=150)
     clip_info = None
-    if kind == "residuals":
+    if kind == "force_history":
+        history = data["force_history"]
+        times = [sample["time"] for sample in history]
+        ax.plot(times, [sample["cd"] for sample in history], label="Cd")
+        ax.plot(times, [sample["cl"] for sample in history], label="Cl")
+        ax.axhline(0.0, color="k", linewidth=0.8)
+        ax.set_xlabel("time")
+        ax.set_ylabel("force coefficient")
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+        ax.set_title("%s (patch %s)" % (data["title"], data.get("force_patch")))
+    elif kind == "residuals":
         history = data["residuals"]
         iterations = [r["iteration"] for r in history]
         for key in ("continuity", "momentum_u", "momentum_v", "overall"):
             ax.semilogy(iterations, [max(r[key], 1e-16) for r in history], label=key)
-        ax.set_xlabel("outer iteration")
+        ax.set_xlabel(data.get("residual_xlabel", "outer iteration"))
         ax.set_ylabel("normalised residual")
         ax.grid(True, which="both", alpha=0.3)
         ax.legend()
@@ -510,7 +652,7 @@ def main():
         ax.set_xlabel("x")
         ax.set_ylabel("y")
         ax.set_aspect("equal", adjustable="box")
-    if kind not in ("residuals", "centerline"):
+    if kind not in ("residuals", "centerline", "force_history"):
         ax.set_title(data["title"])
     elif kind == "residuals":
         ax.set_title(data["title"])

@@ -102,7 +102,7 @@ impl SteadyConfig {
         }
     }
 
-    fn validate(&self) -> CoreResult<()> {
+    pub(crate) fn validate(&self) -> CoreResult<()> {
         let checks = [
             ("density", self.density),
             ("viscosity", self.viscosity),
@@ -199,39 +199,39 @@ impl SteadyResult {
 }
 
 /// Pre-allocated solver workspace (no allocation inside the iteration loop).
-struct Workspace {
-    lsq: LsqGradient,
-    mom_matrix: CsrMatrix,
-    p_matrix: CsrMatrix,
+pub(crate) struct Workspace {
+    pub(crate) lsq: LsqGradient,
+    pub(crate) mom_matrix: CsrMatrix,
+    pub(crate) p_matrix: CsrMatrix,
     /// For each face: matrix positions (owner->neighbour, neighbour->owner)
     /// in the shared sparsity pattern, `usize::MAX` on the boundary.
-    face_pos: Vec<[usize; 2]>,
-    rhs_u: Vec<f64>,
-    rhs_v: Vec<f64>,
-    rhs_p: Vec<f64>,
-    grad_u: Vec<[f64; 2]>,
-    grad_v: Vec<[f64; 2]>,
-    grad_p: Vec<[f64; 2]>,
-    grad_pcorr: Vec<[f64; 2]>,
-    limiter_u: Vec<f64>,
-    limiter_v: Vec<f64>,
-    bnd_u: Vec<f64>,
-    bnd_v: Vec<f64>,
-    bnd_p: Vec<f64>,
-    bnd_pcorr: Vec<f64>,
-    d_cell: Vec<f64>,
-    imbalance: Vec<f64>,
-    p_corr: Vec<f64>,
-    tmp: Vec<f64>,
-    bicg_ws: BicgstabWorkspace,
-    pcg_ws: PcgWorkspace,
-    ic0: Ic0Preconditioner,
-    jacobi_mom: JacobiPreconditioner,
-    jacobi_p: JacobiPreconditioner,
+    pub(crate) face_pos: Vec<[usize; 2]>,
+    pub(crate) rhs_u: Vec<f64>,
+    pub(crate) rhs_v: Vec<f64>,
+    pub(crate) rhs_p: Vec<f64>,
+    pub(crate) grad_u: Vec<[f64; 2]>,
+    pub(crate) grad_v: Vec<[f64; 2]>,
+    pub(crate) grad_p: Vec<[f64; 2]>,
+    pub(crate) grad_pcorr: Vec<[f64; 2]>,
+    pub(crate) limiter_u: Vec<f64>,
+    pub(crate) limiter_v: Vec<f64>,
+    pub(crate) bnd_u: Vec<f64>,
+    pub(crate) bnd_v: Vec<f64>,
+    pub(crate) bnd_p: Vec<f64>,
+    pub(crate) bnd_pcorr: Vec<f64>,
+    pub(crate) d_cell: Vec<f64>,
+    pub(crate) imbalance: Vec<f64>,
+    pub(crate) p_corr: Vec<f64>,
+    pub(crate) tmp: Vec<f64>,
+    pub(crate) bicg_ws: BicgstabWorkspace,
+    pub(crate) pcg_ws: PcgWorkspace,
+    pub(crate) ic0: Ic0Preconditioner,
+    pub(crate) jacobi_mom: JacobiPreconditioner,
+    pub(crate) jacobi_p: JacobiPreconditioner,
 }
 
 impl Workspace {
-    fn new(mesh: &UnstructuredMesh) -> CoreResult<Self> {
+    pub(crate) fn new(mesh: &UnstructuredMesh) -> CoreResult<Self> {
         let n = mesh.n_cells();
         let mut rows: Vec<Vec<usize>> = Vec::with_capacity(n);
         for p in 0..n {
@@ -288,7 +288,7 @@ impl Workspace {
     }
 }
 
-fn boundary_velocity(
+pub(crate) fn boundary_velocity(
     mesh: &UnstructuredMesh,
     config: &SteadyConfig,
     face_id: usize,
@@ -314,7 +314,7 @@ fn boundary_velocity(
 /// with upwind-implicit convection, deferred second-order correction, and
 /// over-relaxed non-orthogonal diffusion decomposition.
 #[allow(clippy::too_many_arguments)]
-fn assemble_momentum(
+pub(crate) fn assemble_momentum(
     mesh: &UnstructuredMesh,
     config: &SteadyConfig,
     ws: &mut Workspace,
@@ -433,7 +433,7 @@ fn assemble_momentum(
     }
 }
 
-fn cell_imbalance(mesh: &UnstructuredMesh, face_flux: &[f64], out: &mut [f64]) {
+pub(crate) fn cell_imbalance(mesh: &UnstructuredMesh, face_flux: &[f64], out: &mut [f64]) {
     for v in out.iter_mut() {
         *v = 0.0;
     }
@@ -445,8 +445,38 @@ fn cell_imbalance(mesh: &UnstructuredMesh, face_flux: &[f64], out: &mut [f64]) {
     }
 }
 
+/// Choi (1999) time-consistent Rhie-Chow correction data.
+///
+/// `delta_old[f] = F_f^n - rho * interp(u^n)_f . Sf` is the difference
+/// between the previous time step's face mass flux and the flux of the
+/// interpolated previous cell velocities (likewise `delta_old2` at
+/// `n-1`). The face flux gains
+/// `(rho d_f / dt) * (b1 * delta_old - b2 * delta_old2)`, where
+/// `(b1, b2) = (1, 0)` for BDF1 and `(2, 1/2)` for BDF2. As `dt -> 0`,
+/// `rho d_f / dt -> 1 / a0` (`a0 = 1` BDF1, `3/2` BDF2), so the
+/// pressure-velocity coupling encoded in the old face flux is carried
+/// into the new step instead of vanishing with `d_f`; this removes the
+/// spurious dependence of the solution on `dt`.
+pub(crate) struct ChoiCorrection<'a> {
+    /// Fixed time step.
+    pub dt: f64,
+    /// BDF old-step coefficient (1 for BDF1, 2 for BDF2).
+    pub b1: f64,
+    /// BDF older-step coefficient (0 for BDF1, 1/2 for BDF2).
+    pub b2: f64,
+    /// `F^n - rho interp(u^n).Sf` per face.
+    pub delta_old: &'a [f64],
+    /// `F^{n-1} - rho interp(u^{n-1}).Sf` per face (zeros for BDF1).
+    pub delta_old2: &'a [f64],
+}
+
 /// Rhie-Chow face mass fluxes from the current velocity/pressure fields.
-fn rhie_chow_flux(
+///
+/// With `choi = Some(..)` the time-consistent (Choi 1999) correction is
+/// added on interior and pressure-outlet faces; prescribed-flux faces
+/// (wall/inlet/symmetry) are exact and uncorrected.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rhie_chow_flux(
     mesh: &UnstructuredMesh,
     config: &SteadyConfig,
     ws: &Workspace,
@@ -454,6 +484,7 @@ fn rhie_chow_flux(
     v: &[f64],
     p: &[f64],
     face_flux: &mut [f64],
+    choi: Option<&ChoiCorrection<'_>>,
 ) {
     let rho = config.density;
     for (fi, face) in mesh.faces().iter().enumerate() {
@@ -477,6 +508,10 @@ fn rhie_chow_flux(
                     / n_dot_d;
                 let u_rc = [u_f[0] - d_f * lambda * n[0], u_f[1] - d_f * lambda * n[1]];
                 face_flux[fi] = rho * (u_rc[0] * face.sf[0] + u_rc[1] * face.sf[1]);
+                if let Some(choi) = choi {
+                    face_flux[fi] += (rho * d_f / choi.dt)
+                        * (choi.b1 * choi.delta_old[fi] - choi.b2 * choi.delta_old2[fi]);
+                }
             }
             None => {
                 let patch = face.patch.unwrap_or(0);
@@ -499,6 +534,10 @@ fn rhie_chow_flux(
                             v[owner] - ws.d_cell[owner] * lambda * n[1],
                         ];
                         face_flux[fi] = rho * (u_rc[0] * face.sf[0] + u_rc[1] * face.sf[1]);
+                        if let Some(choi) = choi {
+                            face_flux[fi] += (rho * ws.d_cell[owner] / choi.dt)
+                                * (choi.b1 * choi.delta_old[fi] - choi.b2 * choi.delta_old2[fi]);
+                        }
                     }
                 }
             }
@@ -510,7 +549,7 @@ fn rhie_chow_flux(
 ///
 /// `grad_pcorr` holds the explicit non-orthogonal correction gradient
 /// (zero on the first corrector loop).
-fn assemble_pressure_correction(
+pub(crate) fn assemble_pressure_correction(
     mesh: &UnstructuredMesh,
     config: &SteadyConfig,
     ws: &mut Workspace,
@@ -572,7 +611,7 @@ fn assemble_pressure_correction(
 }
 
 /// Apply the pressure-correction flux update to `face_flux`.
-fn correct_flux(
+pub(crate) fn correct_flux(
     mesh: &UnstructuredMesh,
     config: &SteadyConfig,
     ws: &Workspace,
@@ -783,7 +822,7 @@ pub fn solve_steady(
         momentum_inner_total += rep_u.iterations + rep_v.iterations;
 
         // --- Rhie-Chow flux + pressure correction ---
-        rhie_chow_flux(mesh, config, &ws, &u, &v, &p, &mut face_flux);
+        rhie_chow_flux(mesh, config, &ws, &u, &v, &p, &mut face_flux, None);
         for g in ws.grad_pcorr.iter_mut() {
             *g = [0.0, 0.0];
         }

@@ -11,7 +11,9 @@
 //! BiCGSTAB momentum, PCG + IC(0) pressure, inletOutlet outlet
 //! stabilisation), Fluent-aligned post-processing, and a lean structured
 //! Van Leer TVD cavity solver kept only as an internal regression
-//! reference. Transient PIMPLE lands in Phase 4 on the same mesh path.
+//! reference. Phase 4 adds transient PIMPLE (BDF1/BDF2, Choi 1999
+//! time-consistent Rhie-Chow, force history / snapshot callbacks) on the
+//! same unstructured mesh path.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -25,6 +27,7 @@ pub mod postprocess;
 pub mod simple;
 pub mod solve_control;
 pub mod structured;
+pub mod transient;
 
 pub use case::{
     BoundaryKind, BoundaryPatchDefinition, CaseDefinition, InletProfileKind, MrfSettings,
@@ -36,3 +39,7 @@ pub use mesh::{BoundaryCondition, Patch, UnstructuredMesh};
 pub use simple::{solve_steady, SteadyConfig, SteadyResult};
 pub use solve_control::{ProgressCallback, SolveControl, SolveProgress};
 pub use structured::{solve_structured_cavity, StructuredCavityConfig, StructuredCavityResult};
+pub use transient::{
+    bdf_coefficients, solve_transient, BdfCoefficients, ForceSample, SnapshotCallback,
+    SnapshotView, StepDiagnostics, TransientConfig, TransientResult,
+};

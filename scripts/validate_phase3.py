@@ -6,10 +6,10 @@ inspect_mesh -> create_or_update_case (Re=20) -> start_simulation
 (progressToken; notifications/progress asserted; read-only queries
 polled while running) -> query_wall_forces (Cd must land in the Phase 2
 gate [2.00, 2.15]) -> torque/sample_line/centerline -> export VTU/VTK
-(PVD structured Phase 4 error) -> render velocity/pressure/streamlines/
+(PVD on a steady case is a structured error; transient PVD in Phase 4) -> render velocity/pressure/streamlines/
 vorticity/residuals/centerline PNGs -> channel/backward_step/impeller/
 custom_geo meshes -> cancel test -> timeout test -> transient
-structured error -> gmsh-missing structured error (second server with
+short solve (Phase 4) -> gmsh-missing structured error (second server with
 OPENFLOW_PYTHON=/usr/bin/python3, which has no gmsh).
 
 Every stdout line from the server is asserted to be a legal JSON-RPC
@@ -387,8 +387,8 @@ def main() -> int:
             exported[fmt] = {"path": str(path), "file_bytes": out["file_bytes"]}
         pvd = client.call_tool("export_case_result",
                                {"case_id": case_id, "format": "pvd"})
-        check("_error" in pvd and "Phase 4" in json.dumps(pvd),
-              f"pvd structured Phase 4 error: {json.dumps(pvd)[:160]}")
+        check("_error" in pvd and "transient" in json.dumps(pvd),
+              f"pvd on steady case structured error: {json.dumps(pvd)[:160]}")
         results["steps"]["export"] = exported
 
         # --- render --------------------------------------------------------
@@ -418,8 +418,8 @@ def main() -> int:
             }
         anim = client.call_tool("render_case_result",
                                 {"case_id": case_id, "kind": "animation"})
-        check("_error" in anim and "Phase 4" in json.dumps(anim),
-              "animation structured Phase 4 error")
+        check("_error" in anim and "transient" in json.dumps(anim),
+              "animation on steady case structured error")
         figures = ROOT / "figures"
         figures.mkdir(exist_ok=True)
         shutil.copy(renders["velocity"]["path"],
@@ -514,20 +514,25 @@ Physical Surface("fluid", 5) = {1};
         results["steps"]["timeout"] = {"case_id": case3, "state": "failed",
                                        "error": timed_out.get("error")}
 
-        # --- transient structured error ------------------------------------
-        print("[10] transient solve structured error")
+        # --- transient short solve (Phase 4) -------------------------------
+        print("[10] transient PIMPLE short solve")
         transient_args = dict(case_args)
         transient_args.update({"name": "transient-probe", "solver": "transient",
-                               "time_step": 0.01, "end_time": 1.0})
+                               "time_step": 0.05, "end_time": 0.5,
+                               "snapshot_interval": 0.25,
+                               "force_patch": "cylinder",
+                               "max_iterations": 20,
+                               "residual_tolerance": 1e-5})
         created4 = client.call_tool("create_or_update_case",
                                     {"mesh_id": mesh_id, "case": transient_args})
         case4 = created4["case_id"]
         client.call_tool("start_simulation", {"case_id": case4})
-        failed, _, _ = poll_case(client, case4, {"failed"}, timeout=60)
-        check("Phase 4" in json.dumps(failed.get("error")),
-              f"transient Phase 4 error: {json.dumps(failed.get('error'))[:160]}")
+        done, _, _ = poll_case(client, case4, {"completed", "failed"},
+                               timeout=300)
+        check(done["state"] == "completed",
+              f"transient case completed: {done.get('error')}")
         results["steps"]["transient"] = {"case_id": case4,
-                                         "error": failed.get("error")}
+                                         "state": done["state"]}
 
         listed = client.call_tool("list_cases", {})
         check(len(listed["cases"]) == 4, f"list_cases sees 4 cases")

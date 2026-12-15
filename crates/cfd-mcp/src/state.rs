@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use cfd_core::mesh::BoundaryCondition;
 use cfd_core::postprocess::{mass_balance, wall_force};
-use cfd_core::simple::SteadyResult;
+use cfd_core::simple::{Residuals, SteadyResult};
+use cfd_core::transient::{ForceSample, TransientResult};
 use cfd_core::{CaseDefinition, SolveControl};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -83,15 +84,111 @@ pub struct ProgressSnapshot {
     pub fraction: Option<f64>,
 }
 
-/// Completed steady-solve data kept for post-processing tools.
+/// One stored transient snapshot field (for PVD export / GIF animation).
+#[derive(Debug, Clone)]
+pub struct SnapshotData {
+    /// Time-step index (0 = initial condition).
+    pub step: usize,
+    /// Physical time.
+    pub time: f64,
+    /// Cell-centred x-velocity.
+    pub u: Vec<f64>,
+    /// Cell-centred y-velocity.
+    pub v: Vec<f64>,
+    /// Cell-centred pressure.
+    pub p: Vec<f64>,
+}
+
+/// Transient-specific completed data (force history, snapshots, CFL).
+#[derive(Debug, Clone)]
+pub struct TransientData {
+    /// Time steps performed.
+    pub steps: usize,
+    /// Fixed time step.
+    pub time_step: f64,
+    /// Physical end time reached.
+    pub end_time: f64,
+    /// Time scheme name (`BackwardEuler` / `Bdf2`).
+    pub time_scheme: String,
+    /// Wall patch of the force history, when recorded.
+    pub force_patch: Option<String>,
+    /// Per-step wall-force history (initial sample + one per step).
+    pub force_history: Vec<ForceSample>,
+    /// Stored snapshots (also written to `<work_dir>/snapshots/`).
+    pub snapshots: Vec<SnapshotData>,
+    /// Maximum cell CFL over all steps.
+    pub cfl_max: f64,
+    /// Steps whose outer iterations reached the residual target.
+    pub converged_steps: usize,
+    /// Total PIMPLE outer iterations.
+    pub total_outer_iterations: usize,
+    /// Largest outlet backflow face fraction at any step end.
+    pub max_backflow_fraction: f64,
+}
+
+impl TransientData {
+    /// Build from a transient result plus the snapshots collected by the
+    /// runner callback.
+    pub fn from_result(result: &TransientResult, snapshots: Vec<SnapshotData>) -> Self {
+        Self {
+            steps: result.steps,
+            time_step: result.time_step,
+            end_time: result.end_time,
+            time_scheme: format!("{:?}", result.time_scheme),
+            force_patch: result.force_patch.clone(),
+            force_history: result.force_history.clone(),
+            snapshots,
+            cfl_max: result.cfl_max,
+            converged_steps: result.converged_steps,
+            total_outer_iterations: result.total_outer_iterations,
+            max_backflow_fraction: result.max_backflow_fraction,
+        }
+    }
+}
+
+/// Completed solve data kept for post-processing tools. `result` holds
+/// the final fields (steady result, or transient final state mapped into
+/// the same container so post-processing tools share one path);
+/// `transient` carries the time-history data for transient cases.
 #[derive(Debug)]
 pub struct CaseResultData {
     /// Imported mesh (patches + cell zones) the case was solved on.
     pub import: cfd_io::GmshImport,
-    /// Steady solver result (fields, residuals, diagnostics).
+    /// Final fields / residuals / diagnostics.
     pub result: SteadyResult,
+    /// Transient history data (`None` for steady cases).
+    pub transient: Option<TransientData>,
     /// Wall-clock solve time [s].
     pub elapsed_seconds: f64,
+}
+
+impl CaseResultData {
+    /// Map a transient result into the shared final-field container.
+    pub fn final_fields_from_transient(result: &TransientResult) -> SteadyResult {
+        SteadyResult {
+            u: result.u.clone(),
+            v: result.v.clone(),
+            p: result.p.clone(),
+            face_flux: result.face_flux.clone(),
+            iterations: result.steps,
+            converged: result.converged_steps == result.steps,
+            residual_history: result
+                .step_history
+                .iter()
+                .map(|step| Residuals {
+                    iteration: step.step,
+                    continuity: step.residuals.continuity,
+                    momentum_u: step.residuals.momentum_u,
+                    momentum_v: step.residuals.momentum_v,
+                    overall: step.residuals.overall,
+                })
+                .collect(),
+            pressure_inner_iterations: result.pressure_inner_iterations,
+            momentum_inner_iterations: result.momentum_inner_iterations,
+            backflow: result.backflow,
+            non_orthogonal_correctors_used: result.non_orthogonal_correctors_used,
+        }
+    }
 }
 
 /// One generated mesh known to the server.
@@ -227,6 +324,47 @@ impl CaseRecord {
                 }
             }
             summary["wall_forces"] = Value::Object(wall_forces);
+            if let Some(transient) = &data.transient {
+                let history = &transient.force_history;
+                let (cd_mean, cl_min, cl_max) = if history.is_empty() {
+                    (None, None, None)
+                } else {
+                    let n = history.len() as f64;
+                    (
+                        Some(history.iter().map(|sample| sample.cd).sum::<f64>() / n),
+                        Some(
+                            history
+                                .iter()
+                                .map(|sample| sample.cl)
+                                .fold(f64::INFINITY, f64::min),
+                        ),
+                        Some(
+                            history
+                                .iter()
+                                .map(|sample| sample.cl)
+                                .fold(f64::NEG_INFINITY, f64::max),
+                        ),
+                    )
+                };
+                summary["transient"] = json!({
+                    "steps": transient.steps,
+                    "time_step": transient.time_step,
+                    "end_time": transient.end_time,
+                    "time_scheme": transient.time_scheme,
+                    "cfl_max": transient.cfl_max,
+                    "converged_steps": transient.converged_steps,
+                    "total_outer_iterations": transient.total_outer_iterations,
+                    "max_backflow_fraction": transient.max_backflow_fraction,
+                    "force_patch": transient.force_patch,
+                    "force_history_samples": history.len(),
+                    "cd_mean": cd_mean,
+                    "cl_min": cl_min,
+                    "cl_max": cl_max,
+                    "snapshots": transient.snapshots.iter().map(|snapshot| json!({
+                        "step": snapshot.step, "time": snapshot.time,
+                    })).collect::<Vec<_>>(),
+                });
+            }
             summary["elapsed_seconds"] = json!(data.elapsed_seconds);
         }
         summary

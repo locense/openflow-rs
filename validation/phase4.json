@@ -1,0 +1,288 @@
+{
+  "phase": 4,
+  "couette": {
+    "end_time": 1.0,
+    "gap_h": 1.0,
+    "mesh_note": "single column, symmetry sides (zero normal flux / zero gradient) = x-homogeneous field; error at cell centres vs analytic series",
+    "nu": 0.1,
+    "nx": 1,
+    "ny": 320,
+    "schemes": {
+      "backward_euler": {
+        "runs": [
+          {
+            "converged_steps": 10,
+            "dt": 0.1,
+            "elapsed_seconds": 0.085958041,
+            "l2_error": 0.00869726446915846,
+            "linf_error": 0.014189000650003503,
+            "outer_per_step": 2.0,
+            "steps": 10
+          },
+          {
+            "converged_steps": 20,
+            "dt": 0.05,
+            "elapsed_seconds": 0.036063547,
+            "l2_error": 0.00438744787533598,
+            "linf_error": 0.007095932218109557,
+            "outer_per_step": 2.0,
+            "steps": 20
+          },
+          {
+            "converged_steps": 40,
+            "dt": 0.025,
+            "elapsed_seconds": 0.047801228,
+            "l2_error": 0.0022041047701559036,
+            "linf_error": 0.003547305527342004,
+            "outer_per_step": 2.0,
+            "steps": 40
+          },
+          {
+            "converged_steps": 80,
+            "dt": 0.0125,
+            "elapsed_seconds": 0.064900854,
+            "l2_error": 0.001105419089580889,
+            "linf_error": 0.0017744252583319353,
+            "outer_per_step": 2.0,
+            "steps": 80
+          },
+          {
+            "converged_steps": 160,
+            "dt": 0.00625,
+            "elapsed_seconds": 0.091953446,
+            "l2_error": 0.0005543333184885387,
+            "linf_error": 0.0008885625094097738,
+            "outer_per_step": 2.0,
+            "steps": 160
+          }
+        ],
+        "fit_order": 0.9932260704693462,
+        "pairwise_orders": [
+          0.9871797189973291,
+          0.9931891829535394,
+          0.9955993708527876,
+          0.995767802639913
+        ],
+        "fit_points_dt": [
+          0.1,
+          0.05,
+          0.025,
+          0.0125,
+          0.00625
+        ],
+        "fit_order_all_points": 0.9932260704693462
+      },
+      "bdf2": {
+        "runs": [
+          {
+            "converged_steps": 10,
+            "dt": 0.1,
+            "elapsed_seconds": 0.026743269,
+            "l2_error": 0.0009269001668957293,
+            "linf_error": 0.0015959154834020994,
+            "outer_per_step": 2.0,
+            "steps": 10
+          },
+          {
+            "converged_steps": 20,
+            "dt": 0.05,
+            "elapsed_seconds": 0.032321679,
+            "l2_error": 0.00021321783258201,
+            "linf_error": 0.0003596871533617374,
+            "outer_per_step": 2.0,
+            "steps": 20
+          },
+          {
+            "converged_steps": 40,
+            "dt": 0.025,
+            "elapsed_seconds": 0.041242999,
+            "l2_error": 5.239907692995295e-05,
+            "linf_error": 8.731936353445491e-05,
+            "outer_per_step": 2.0,
+            "steps": 40
+          },
+          {
+            "converged_steps": 80,
+            "dt": 0.0125,
+            "elapsed_seconds": 0.057393784,
+            "l2_error": 1.4033686557254242e-05,
+            "linf_error": 2.277143152407124e-05,
+            "outer_per_step": 2.0,
+            "steps": 80
+          },
+          {
+            "converged_steps": 160,
+            "dt": 0.00625,
+            "elapsed_seconds": 0.082032919,
+            "l2_error": 4.7923694890296815e-06,
+            "linf_error": 7.200863824802228e-06,
+            "outer_per_step": 2.0,
+            "steps": 160
+          }
+        ],
+        "fit_order": 2.016105882928806,
+        "pairwise_orders": [
+          2.1200858560140396,
+          2.024714801311916,
+          1.9006473519994238
+        ],
+        "fit_points_dt": [
+          0.1,
+          0.05,
+          0.025,
+          0.0125
+        ],
+        "fit_order_all_points": 1.911642416543929
+      }
+    },
+    "wall_velocity": 1.0,
+    "figure": "figures/phase4_couette_order.png"
+  },
+  "karman": {
+    "mesh_generation": {
+      "out": "/home/hatch/workspace/openflow-rs/validation/phase4/cylinder_full.msh",
+      "surface_elements": {
+        "2": 24768
+      },
+      "nodes": 12555,
+      "surface_size": 0.02,
+      "near_size": 0.05,
+      "wake_size": 0.1
+    },
+    "mesh_path": "validation/phase4/cylinder_full.msh",
+    "domain": "x in [-15, 35], y in [-15, 15], D=1 (blockage 1/30), symmetry top/bottom, inlet U=1, pressure outlet",
+    "reynolds": 100.0,
+    "initial_condition": "uniform U=1 plus localised transverse perturbation v=0.2*exp(-((x-1.5)^2+y^2)/0.5)",
+    "summary": {
+      "alpha_p": 0.4,
+      "alpha_u": 0.8,
+      "backflow_final": {
+        "backflow_faces": 0,
+        "backflow_fraction": 0.0,
+        "outlet_faces": 34
+      },
+      "case": "karman-re100",
+      "cell_types": {
+        "other": 0,
+        "quad4": 0,
+        "tri3": 24768
+      },
+      "cells": 24768,
+      "cfl_max": 13.483046689461805,
+      "converged_steps": 3000,
+      "dt": 0.05,
+      "elapsed_seconds": 1650.328808657,
+      "end_time": 150.0,
+      "limiter_k": 1.0,
+      "mass_relative_imbalance": 2.317006968414354e-07,
+      "max_aspect_ratio": 2.1344302438778797,
+      "max_backflow_fraction": 0.0,
+      "max_non_orthogonality_deg": 31.700991565784953,
+      "mesh_path": "/home/hatch/workspace/openflow-rs/validation/phase4/cylinder_full.msh",
+      "momentum_inner_iterations": 198694,
+      "nodes": 12554,
+      "outer_iterations_max": 40,
+      "outer_per_step": 7.355333333333333,
+      "perturbation_amplitude": 0.2,
+      "pressure_inner_iterations": 1267489,
+      "residual_tolerance": 1e-06,
+      "seconds_per_step": 0.5501096028856667,
+      "snapshots": 151,
+      "steps": 3000,
+      "total_outer_iterations": 22066
+    },
+    "outer_convergence_sensitivity": "restart from developed state, dt=0.05: residual 1e-5 (alpha 0.7/0.3) St=0.1479; residual 1e-6 (alpha 0.85/0.5) St=0.1644; residual 1e-7 (alpha 0.85/0.5) St=0.1663; limiter_k 1->5 and dt 0.05->0.025 at residual 1e-5 changed St by <0.005, so outer under-convergence, not mesh/dt/limiter, was the dominant error",
+    "statistics": {
+      "window": [
+        120.0,
+        150.0
+      ],
+      "samples_in_window": 601,
+      "cd_mean": 1.3551119550561985,
+      "cd_min": 1.3455592799424045,
+      "cd_max": 1.364748097884063,
+      "cl_mean": 0.0014542619867280258,
+      "cl_min": -0.32970862500434583,
+      "cl_max": 0.3305457275569923,
+      "cl_amplitude_half_range": 0.33012717628066907,
+      "cl_peak_abs": 0.3305457275569923,
+      "period_mean_zero_crossing": 6.069437411892757,
+      "period_std_zero_crossing": 0.0003667461718651134,
+      "periods_counted": 4,
+      "strouhal_zero_crossing": 0.1647599163046892,
+      "strouhal_fft": 0.16516114231794252,
+      "max_abs_dcd_per_step": 0.0011149273665527204,
+      "max_abs_dcl_per_step": 0.01724251191972622,
+      "max_backflow_fraction_window": 0.0,
+      "max_backflow_faces_window": 0,
+      "outlet_faces": 34
+    },
+    "figures": {
+      "force_history": "figures/phase4_karman_force_history.png",
+      "vorticity": "figures/phase4_karman_vorticity.png",
+      "gif": "figures/phase4_karman.gif",
+      "gif_bytes": 1667220,
+      "gif_frames": 31,
+      "vorticity_clip": "symmetric clip +/-10.3 (99th percentile)"
+    }
+  },
+  "mcp_e2e": {
+    "mesh": {
+      "mesh_id": "mesh-0001",
+      "cells": 9828,
+      "patches": [
+        "symmetry_bottom",
+        "outlet",
+        "symmetry_top",
+        "inlet",
+        "cylinder"
+      ]
+    },
+    "solve": {
+      "case_id": "case-0001",
+      "elapsed_seconds": 7.721795320510864,
+      "progress_notifications": 6,
+      "status_polls": 15,
+      "max_status_query_seconds": 0.0050563812255859375
+    },
+    "force_history_samples": 101,
+    "final_cd": 1.3547061614328846,
+    "renders": {
+      "force_history": {
+        "path": "/home/hatch/workspace/openflow-rs/cases/phase4-mcp-e2e/case-0001/render_force_history.png",
+        "file_bytes": 45798,
+        "frames": null,
+        "clip": null
+      },
+      "vorticity": {
+        "path": "/home/hatch/workspace/openflow-rs/cases/phase4-mcp-e2e/case-0001/render_vorticity.png",
+        "file_bytes": 105896,
+        "frames": null,
+        "clip": {
+          "symmetric": true,
+          "upper_percentile": 99.0,
+          "vmax": 7.440365133338469,
+          "vmin": -7.440365133338469
+        }
+      },
+      "animation": {
+        "path": "/home/hatch/workspace/openflow-rs/cases/phase4-mcp-e2e/case-0001/render_animation.gif",
+        "file_bytes": 369052,
+        "frames": 11,
+        "clip": {
+          "symmetric": true,
+          "upper_percentile": 99.0,
+          "vmax": 8.256263677167672,
+          "vmin": -8.256263677167672
+        }
+      }
+    },
+    "export_pvd": {
+      "path": "/home/hatch/workspace/openflow-rs/cases/phase4-mcp-e2e/case-0001/result.pvd",
+      "file_bytes": 1169,
+      "snapshots": 11
+    },
+    "stdout_lines": 30
+  },
+  "elapsed_seconds": 1729.8231453895569
+}

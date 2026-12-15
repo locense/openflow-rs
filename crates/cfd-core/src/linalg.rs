@@ -204,6 +204,9 @@ pub struct Ic0Preconditioner {
     col_idx: Vec<usize>,
     diag_idx: Vec<usize>,
     values: Vec<f64>,
+    /// Position of each stored lower entry in the source matrix values
+    /// (pre-resolved once; factorisation is a hot loop).
+    a_pos: Vec<usize>,
     /// Diagonal shift that was needed to keep all pivots positive
     /// (0.0 when the plain IC(0) succeeded).
     pub diagonal_shift: f64,
@@ -217,15 +220,18 @@ impl Ic0Preconditioner {
         let mut row_ptr = Vec::with_capacity(n + 1);
         let mut col_idx = Vec::new();
         let mut diag_idx = Vec::with_capacity(n);
+        let mut a_pos = Vec::new();
         row_ptr.push(0);
         for i in 0..n {
             let (cols, _) = a.row(i);
-            for &c in cols {
+            let row_start = a.row_ptr()[i];
+            for (k, &c) in cols.iter().enumerate() {
                 if c <= i {
                     if c == i {
                         diag_idx.push(col_idx.len());
                     }
                     col_idx.push(c);
+                    a_pos.push(row_start + k);
                 }
             }
             row_ptr.push(col_idx.len());
@@ -237,6 +243,7 @@ impl Ic0Preconditioner {
             col_idx,
             diag_idx,
             values,
+            a_pos,
             diagonal_shift: 0.0,
         }
     }
@@ -263,10 +270,7 @@ impl Ic0Preconditioner {
             let (ls, le) = (self.row_ptr[i], self.row_ptr[i + 1]);
             for lk in ls..le {
                 let j = self.col_idx[lk];
-                let mut sum = match a.entry_index(i, j) {
-                    Some(pos) => a.value_at(pos),
-                    None => 0.0,
-                };
+                let mut sum = a.value_at(self.a_pos[lk]);
                 if i == j {
                     sum += shift * a.diag(i).abs();
                 }

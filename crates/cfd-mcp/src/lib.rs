@@ -1,6 +1,8 @@
 //! MCP control layer for openflow-rs (SolidCraft-style closed loop).
 //!
-//! Phase 3 delivers the real stdio MCP server (rmcp + tokio + schemars):
+//! Real stdio MCP server (rmcp + tokio + schemars), Phase 3 steady
+//! closed loop plus Phase 4 transient PIMPLE (force history, snapshots
+//! / PVD, force-history and animation-GIF renders):
 //!
 //! - [`config`] — cases directory + Python interpreter resolution
 //!   (`OPENFLOW_PYTHON` → local `.venv/bin/python` → `python3`).

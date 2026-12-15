@@ -1,10 +1,12 @@
 //! The MCP tool surface: 13 tools on the rmcp stdio server.
 //!
-//! Steady-state tools are fully implemented in Phase 3. Transient/MRF
-//! fields are accepted in case definitions, but solving them returns a
-//! structured `not_implemented` error naming Phase 4 / Phase 5 — never a
-//! faked result. All tool outputs are structured JSON; errors carry
-//! `{error, message, ...}` data (see [`McpError::to_json`]).
+//! Steady tools (Phase 3) and transient PIMPLE (Phase 4: BDF1/BDF2,
+//! force history, snapshots/PVD, force-history + animation renders) are
+//! fully implemented. MRF fields are accepted in case definitions, but
+//! solving them returns a structured `not_implemented` error naming
+//! Phase 5 — never a faked result. All tool outputs are structured
+//! JSON; errors carry `{error, message, ...}` data
+//! (see [`McpError::to_json`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,12 +106,12 @@ pub const TOOLS: &[ToolDefinition] = &[
     },
     ToolDefinition {
         name: "export_case_result",
-        description: "Export VTK/VTU results for a case (PVD in Phase 4)",
+        description: "Export VTK/VTU/PVD results for a case (PVD = transient snapshot series)",
         phase: "Phase 3",
     },
     ToolDefinition {
         name: "render_case_result",
-        description: "Headless matplotlib render (velocity/pressure/streamlines/residuals/centerline/vorticity; force_history/animation in Phase 4)",
+        description: "Headless matplotlib render (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation GIF)",
         phase: "Phase 3",
     },
 ];
@@ -191,7 +193,7 @@ pub struct MrfParams {
 pub struct CaseParams {
     /// Human-readable case name.
     pub name: Option<String>,
-    /// steady / transient (transient solve in Phase 4).
+    /// steady / transient (transient PIMPLE, Phase 4).
     pub solver: Option<String>,
     /// Density rho [kg/m^3].
     pub density: Option<f64>,
@@ -209,7 +211,8 @@ pub struct CaseParams {
     pub pressure_under_relaxation: Option<f64>,
     /// Venkatakrishnan limiter constant (default auto: 5.0 steady / 1.0 transient).
     pub limiter_k: Option<f64>,
-    /// Maximum outer iterations (default 1000).
+    /// Maximum outer iterations (steady total / transient PIMPLE outer
+    /// iterations per step; default 1000).
     pub max_iterations: Option<u64>,
     /// Normalised-residual convergence target (default 1e-6).
     pub residual_tolerance: Option<f64>,
@@ -219,6 +222,12 @@ pub struct CaseParams {
     pub time_step: Option<f64>,
     /// End time [s] (transient only).
     pub end_time: Option<f64>,
+    /// Snapshot interval [s] (transient; enables PVD + animation).
+    pub snapshot_interval: Option<f64>,
+    /// Wall patch for the per-step force history (default first wall).
+    pub force_patch: Option<String>,
+    /// Initial velocity [u, v] (default inlet velocity).
+    pub initial_velocity: Option<[f64; 2]>,
     /// MRF rotating-zone settings (solve in Phase 5).
     pub mrf: Option<MrfParams>,
     /// Per-patch boundary assignments (empty = name-based inference).
@@ -298,6 +307,9 @@ impl CaseParams {
         }
         case.time_step = self.time_step;
         case.end_time = self.end_time;
+        case.snapshot_interval = self.snapshot_interval;
+        case.force_patch = self.force_patch;
+        case.initial_velocity = self.initial_velocity;
         if let Some(mrf) = self.mrf {
             case.mrf = Some(MrfSettings {
                 zone_name: mrf.zone_name,
@@ -495,7 +507,7 @@ pub struct CenterlineParams {
 pub struct ExportCaseParams {
     /// Case id with a completed result.
     pub case_id: String,
-    /// vtu (default) / vtk / pvd (Phase 4).
+    /// vtu (default) / vtk / pvd (transient snapshot series).
     #[serde(default)]
     pub format: Option<String>,
     /// Explicit output path (default `<case work_dir>/result.<format>`).
@@ -804,6 +816,16 @@ impl OpenFlowMcp {
                 params.case_id
             ))));
         }
+        let force_history = data.transient.as_ref().map(|transient| {
+            json!({
+                "force_patch": transient.force_patch,
+                "samples": transient.force_history.iter().map(|sample| json!({
+                    "step": sample.step, "time": sample.time,
+                    "fx": sample.fx * multiplier, "fy": sample.fy * multiplier,
+                    "cd": sample.cd * multiplier, "cl": sample.cl * multiplier,
+                })).collect::<Vec<_>>(),
+            })
+        });
         ok(json!({
             "case_id": params.case_id,
             "symmetry_multiplier": multiplier,
@@ -811,6 +833,7 @@ impl OpenFlowMcp {
             "reference_length": record.definition.reference_length,
             "density": record.definition.density,
             "wall_forces": patches,
+            "force_history": force_history,
         }))
     }
 
@@ -937,20 +960,17 @@ impl OpenFlowMcp {
         }))
     }
 
-    /// Export a completed case result as VTU/VTK (PVD lands in Phase 4).
-    #[tool(description = "Export completed case result as VTU or legacy VTK (PVD in Phase 4)")]
+    /// Export a completed case result as VTU/VTK, or the transient
+    /// snapshot series as a ParaView PVD collection (+ step_XXXX.vtu).
+    #[tool(
+        description = "Export completed case result as VTU, legacy VTK, or PVD snapshot series (transient)"
+    )]
     async fn export_case_result(
         &self,
         Parameters(params): Parameters<ExportCaseParams>,
     ) -> ToolResult {
         let format = params.format.as_deref().unwrap_or("vtu").to_lowercase();
-        if format == "pvd" {
-            return Err(to_error_data(McpError::NotImplemented {
-                feature: "ParaView .pvd time-series export",
-                phase: "Phase 4",
-            }));
-        }
-        if format != "vtu" && format != "vtk" {
+        if format != "vtu" && format != "vtk" && format != "pvd" {
             return Err(to_error_data(McpError::InvalidConfig(format!(
                 "export format must be vtu|vtk|pvd, got `{format}`"
             ))));
@@ -961,6 +981,56 @@ impl OpenFlowMcp {
             Some(path) => PathBuf::from(path),
             None => record.work_dir.join(format!("result.{format}")),
         };
+        if format == "pvd" {
+            let transient = data.transient.as_ref().ok_or_else(|| {
+                to_error_data(McpError::InvalidConfig(
+                    "pvd export needs a transient case with snapshots                      (set snapshot_interval on the case)"
+                        .to_owned(),
+                ))
+            })?;
+            if transient.snapshots.is_empty() {
+                return Err(to_error_data(McpError::InvalidConfig(
+                    "pvd export: case stored no snapshots (set snapshot_interval)".to_owned(),
+                )));
+            }
+            let parent = output_path
+                .parent()
+                .map(|path| path.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut entries = Vec::with_capacity(transient.snapshots.len());
+            for snapshot in &transient.snapshots {
+                let file_name = cfd_io::snapshot_file_name(snapshot.step as u64);
+                let path = parent.join("snapshots").join(&file_name);
+                cfd_io::write_vtu(
+                    &path,
+                    &data.import.mesh,
+                    &snapshot.u,
+                    &snapshot.v,
+                    &snapshot.p,
+                )
+                .map_err(|e| to_error_data(McpError::Io(e)))?;
+                entries.push(cfd_io::PvdEntry {
+                    timestep: snapshot.time,
+                    file: format!("snapshots/{}", file_name.display()),
+                });
+            }
+            cfd_io::write_pvd(&output_path, &entries)
+                .map_err(|e| to_error_data(McpError::Io(e)))?;
+            let bytes = std::fs::metadata(&output_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            return ok(json!({
+                "case_id": params.case_id,
+                "format": format,
+                "output_path": output_path.display().to_string(),
+                "file_bytes": bytes,
+                "cells": data.import.mesh.n_cells(),
+                "snapshots": entries.len(),
+                "entries": entries.iter().map(|entry| json!({
+                    "timestep": entry.timestep, "file": entry.file,
+                })).collect::<Vec<_>>(),
+            }));
+        }
         let write_result = if format == "vtu" {
             cfd_io::write_vtu(
                 &output_path,
@@ -992,9 +1062,10 @@ impl OpenFlowMcp {
     }
 
     /// Render a completed case with headless matplotlib (velocity /
-    /// pressure / streamlines / residuals / centerline / vorticity).
+    /// pressure / streamlines / residuals / centerline / vorticity /
+    /// force_history PNG, animation GIF for transient cases).
     #[tool(
-        description = "Render completed case to PNG via matplotlib (velocity/pressure/streamlines/residuals/centerline/vorticity)"
+        description = "Render completed case via matplotlib (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation GIF)"
     )]
     async fn render_case_result(
         &self,
@@ -1013,8 +1084,8 @@ impl OpenFlowMcp {
 
 #[tool_handler(
     name = "openflow-rs",
-    version = "0.5.0",
-    instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/sample_line/render_case_result. Steady solve implemented; transient (Phase 4) and MRF (Phase 5) definitions are accepted but solving returns structured not_implemented errors."
+    version = "0.6.0",
+    instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/sample_line/render_case_result. Steady and transient PIMPLE (Phase 4) implemented; MRF (Phase 5) definitions are accepted but solving returns structured not_implemented errors."
 )]
 impl ServerHandler for OpenFlowMcp {
     fn get_info(&self) -> ServerConfig {
@@ -1026,8 +1097,8 @@ impl ServerHandler for OpenFlowMcp {
             .with_instructions(
                 "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> \
                  start_simulation (async, progress/cancel) -> query_wall_forces / \
-                 sample_line / render_case_result. Steady solve implemented; \
-                 transient (Phase 4) and MRF (Phase 5) solving return structured \
+                 sample_line / render_case_result. Steady and transient PIMPLE \
+                 (Phase 4) implemented; MRF (Phase 5) solving returns structured \
                  not_implemented errors.",
             )
     }

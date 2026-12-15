@@ -17,14 +17,18 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cfd_core::simple::{solve_steady, SteadyConfig};
+use cfd_core::simple::{solve_steady, InletProfile, SteadyConfig};
+use cfd_core::transient::{solve_transient, SnapshotCallback, TransientConfig};
 use cfd_core::{BoundaryKind, CaseDefinition, InletProfileKind, SolveControl, SolverKind};
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::{Peer, RoleServer};
 use serde_json::Value;
 
 use crate::config::PythonInterpreter;
-use crate::state::{persist_summary, CaseManager, CaseResultData, CaseState, ProgressSnapshot};
+use crate::state::{
+    persist_summary, CaseManager, CaseResultData, CaseState, ProgressSnapshot, SnapshotData,
+    TransientData,
+};
 use crate::{McpError, McpResult};
 
 /// Default per-solve timeout when the client does not specify one [s].
@@ -78,42 +82,21 @@ where
     }
 }
 
-/// Solve one steady case from its definition + mesh file (blocking).
-///
-/// Transient PIMPLE (Phase 4) and MRF (Phase 5) definitions are accepted by
-/// `create_or_update_case` but fail here with a structured
-/// [`McpError::NotImplemented`] naming the delivering phase.
-pub fn solve_case_blocking(
-    definition: &CaseDefinition,
-    mesh_path: &std::path::Path,
-    control: &SolveControl,
-) -> McpResult<CaseResultData> {
-    if definition.solver == SolverKind::Transient {
-        return Err(McpError::NotImplemented {
-            feature: "transient PIMPLE solve",
-            phase: "Phase 4",
-        });
-    }
-    if definition.mrf.is_some() {
-        return Err(McpError::NotImplemented {
-            feature: "MRF rotating-zone solve",
-            phase: "Phase 5",
-        });
-    }
-    let import = cfd_io::read_gmsh_msh(mesh_path, definition)?;
-    // Spatially varying inlet profile (mirrors the CLI path exactly so
-    // both entry points solve identical cases).
+/// Spatially varying inlet profile (mirrors the CLI path exactly so both
+/// entry points solve identical cases).
+fn inlet_profile_for(definition: &CaseDefinition) -> McpResult<Option<InletProfile>> {
     let profiled: Vec<_> = definition
         .boundaries
         .iter()
         .filter(|b| b.kind == BoundaryKind::Inlet && b.profile != InletProfileKind::Uniform)
         .collect();
-    let inlet_profile = match profiled.as_slice() {
-        [] => None,
+    match profiled.as_slice() {
+        [] => Ok(None),
         [only] => {
             let patch = (*only).clone();
-            Some(Arc::new(move |point: [f64; 2]| patch.velocity_at(point))
-                as cfd_core::simple::InletProfile)
+            Ok(Some(
+                Arc::new(move |point: [f64; 2]| patch.velocity_at(point)) as InletProfile,
+            ))
         }
         many => {
             if many
@@ -121,19 +104,111 @@ pub fn solve_case_blocking(
                 .all(|b| b.profile == many[0].profile && b.velocity == many[0].velocity)
             {
                 let patch = many[0].clone();
-                Some(Arc::new(move |point: [f64; 2]| patch.velocity_at(point))
-                    as cfd_core::simple::InletProfile)
+                Ok(Some(
+                    Arc::new(move |point: [f64; 2]| patch.velocity_at(point)) as InletProfile,
+                ))
             } else {
-                return Err(McpError::InvalidConfig(
+                Err(McpError::InvalidConfig(
                     "distinct parabolic profiles on multiple inlets are not supported yet"
                         .to_owned(),
-                ));
+                ))
             }
         }
-    };
+    }
+}
+
+/// Solve one case from its definition + mesh file (blocking).
+///
+/// Steady SIMPLE and transient PIMPLE (Phase 4) are solved here; MRF
+/// (Phase 5) definitions fail with a structured
+/// [`McpError::NotImplemented`] naming the delivering phase. Transient
+/// snapshots are written to `<work_dir>/snapshots/step_XXXX.vtu` (plus
+/// `<work_dir>/result.pvd`) when a work directory is supplied, and kept
+/// in memory for PVD export / GIF animation.
+pub fn solve_case_blocking(
+    definition: &CaseDefinition,
+    mesh_path: &std::path::Path,
+    work_dir: Option<&std::path::Path>,
+    control: &SolveControl,
+) -> McpResult<CaseResultData> {
+    if definition.mrf.is_some() {
+        return Err(McpError::NotImplemented {
+            feature: "MRF rotating-zone solve",
+            phase: "Phase 5",
+        });
+    }
+    let import = cfd_io::read_gmsh_msh(mesh_path, definition)?;
+    let inlet_profile = inlet_profile_for(definition)?;
+    if definition.solver == SolverKind::Transient {
+        let mut config = TransientConfig::from_case(definition)?;
+        config.inlet_profile = inlet_profile;
+        let snapshots = Arc::new(Mutex::new(Vec::<SnapshotData>::new()));
+        let callback: Option<SnapshotCallback> = if definition.snapshot_interval.is_some() {
+            let mesh = import.mesh.clone();
+            let collected = Arc::clone(&snapshots);
+            let dir = work_dir.map(|path| path.to_path_buf());
+            Some(Arc::new(move |view: cfd_core::SnapshotView<'_>| {
+                if let Some(dir) = &dir {
+                    let path = dir
+                        .join("snapshots")
+                        .join(cfd_io::snapshot_file_name(view.step as u64));
+                    cfd_io::write_vtu(&path, &mesh, view.u, view.v, view.p).map_err(|err| {
+                        cfd_core::CoreError::Numerical(format!(
+                            "write snapshot {}: {err}",
+                            path.display()
+                        ))
+                    })?;
+                }
+                if let Ok(mut guard) = collected.lock() {
+                    guard.push(SnapshotData {
+                        step: view.step,
+                        time: view.time,
+                        u: view.u.to_vec(),
+                        v: view.v.to_vec(),
+                        p: view.p.to_vec(),
+                    });
+                }
+                Ok(())
+            }) as SnapshotCallback)
+        } else {
+            None
+        };
+        let started = Instant::now();
+        let result = solve_transient(&import.mesh, &config, control, callback.as_ref())?;
+        let elapsed_seconds = started.elapsed().as_secs_f64();
+        let collected = snapshots
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if let Some(dir) = work_dir {
+            if !collected.is_empty() {
+                let entries: Vec<cfd_io::PvdEntry> = collected
+                    .iter()
+                    .map(|snapshot| cfd_io::PvdEntry {
+                        timestep: snapshot.time,
+                        file: format!(
+                            "snapshots/{}",
+                            cfd_io::snapshot_file_name(snapshot.step as u64).display()
+                        ),
+                    })
+                    .collect();
+                cfd_io::write_pvd(&dir.join("result.pvd"), &entries)?;
+            }
+        }
+        let transient = TransientData::from_result(&result, collected);
+        let final_fields = CaseResultData::final_fields_from_transient(&result);
+        return Ok(CaseResultData {
+            import,
+            result: final_fields,
+            transient: Some(transient),
+            elapsed_seconds,
+        });
+    }
     let config = SteadyConfig {
         inlet_profile,
-        initial_velocity: definition.inlet_velocity,
+        initial_velocity: definition
+            .initial_velocity
+            .unwrap_or(definition.inlet_velocity),
         ..SteadyConfig::from_case(definition, definition.effective_reference_velocity())
     };
     let started = Instant::now();
@@ -141,6 +216,7 @@ pub fn solve_case_blocking(
     Ok(CaseResultData {
         import,
         result,
+        transient: None,
         elapsed_seconds: started.elapsed().as_secs_f64(),
     })
 }
@@ -182,7 +258,13 @@ pub fn start_case(
         (definition, mesh_path, work_dir, record.status_json())
     };
 
-    let max_iterations = definition.max_iterations.max(1);
+    // Progress total: outer iterations (steady) or time steps (transient).
+    let max_iterations = match (definition.solver, definition.time_step, definition.end_time) {
+        (SolverKind::Transient, Some(dt), Some(end)) if dt > 0.0 => {
+            ((end / dt).round() as u64).max(1)
+        }
+        _ => definition.max_iterations.max(1),
+    };
     let progress_manager = Arc::clone(&manager);
     let progress_case_id = case_id.to_owned();
     let runtime = tokio::runtime::Handle::current();
@@ -199,7 +281,10 @@ pub fn start_case(
             }
         }
         if let (Some(peer), Some(token)) = (&peer, &progress_token) {
-            if progress.iteration == 1 || progress.iteration % PROGRESS_NOTIFY_EVERY == 0 {
+            if progress.iteration == 1
+                || progress.iteration % PROGRESS_NOTIFY_EVERY == 0
+                || progress.iteration == max_iterations
+            {
                 let peer = peer.clone();
                 let token = token.clone();
                 let message = match progress.residual {
@@ -232,8 +317,14 @@ pub fn start_case(
     tokio::spawn(async move {
         let solve_definition = definition;
         let solve_mesh_path = mesh_path;
+        let solve_work_dir = work_dir.clone();
         let outcome = run_blocking(control.clone(), timeout_seconds, move |control| {
-            solve_case_blocking(&solve_definition, &solve_mesh_path, control)
+            solve_case_blocking(
+                &solve_definition,
+                &solve_mesh_path,
+                Some(&solve_work_dir),
+                control,
+            )
         })
         .await;
         let mut guard = match task_manager.lock() {
@@ -574,22 +665,19 @@ except Exception as err:\n\
     }
 
     #[test]
-    fn transient_and_mrf_solves_fail_structured() {
+    fn mrf_solve_fails_structured_and_transient_needs_a_mesh() {
+        // Transient is implemented (Phase 4): a missing mesh is an I/O
+        // error, not a not-implemented error.
         let mut definition = CaseDefinition::for_solver(SolverKind::Transient);
         definition.time_step = Some(0.01);
         definition.end_time = Some(1.0);
         let result = solve_case_blocking(
             &definition,
             std::path::Path::new("nope.msh"),
+            None,
             &SolveControl::new(),
         );
-        assert!(matches!(
-            result,
-            Err(McpError::NotImplemented {
-                phase: "Phase 4",
-                ..
-            })
-        ));
+        assert!(matches!(result, Err(McpError::Io(_))), "{result:?}");
         let definition = CaseDefinition {
             mrf: Some(cfd_core::MrfSettings {
                 zone_name: "rotor".to_owned(),
@@ -601,6 +689,7 @@ except Exception as err:\n\
         let result = solve_case_blocking(
             &definition,
             std::path::Path::new("nope.msh"),
+            None,
             &SolveControl::new(),
         );
         assert!(matches!(

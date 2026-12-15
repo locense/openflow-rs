@@ -7,8 +7,10 @@
 //! traceback.
 //!
 //! Templates: `channel` (structured Quad4), `backward_step` (1:2 sudden
-//! expansion, Phase 2 geometry), `cylinder` (mirror half-domain, Phase 2
-//! geometry), `impeller` (2D centrifugal impeller geometry: hub eye inlet,
+//! expansion, Phase 2 geometry), `cylinder` (mirror half-domain by
+//! default, Phase 2 geometry; `full_domain=true` gives the full domain
+//! y in [-15D, 15D] for transient vortex shedding, Phase 4), `impeller`
+//! (2D centrifugal impeller geometry: hub eye inlet,
 //! outer outlet, radial blades; MRF solve is Phase 5) and `custom_geo`
 //! (user-supplied Gmsh `.geo` script text or path).
 
@@ -34,7 +36,8 @@ pub enum MeshTemplate {
     Channel,
     /// Backward-facing step (1:2 sudden expansion).
     BackwardStep,
-    /// Cylinder in cross-flow (mirror half-domain).
+    /// Cylinder in cross-flow (mirror half-domain, or full domain with
+    /// `full_domain=true`).
     Cylinder,
     /// 2D centrifugal impeller geometry (MRF solve in Phase 5).
     Impeller,
@@ -83,6 +86,9 @@ pub struct MeshParameters {
     pub near_size: Option<f64>,
     /// Wake mesh size (cylinder template).
     pub wake_size: Option<f64>,
+    /// Full-domain cylinder (y in [-15D, 15D], symmetry top/bottom) for
+    /// transient vortex shedding; default mirror half-domain.
+    pub full_domain: Option<bool>,
     /// Streamwise divisions (channel template, default 80).
     pub nx: Option<u64>,
     /// Cross-stream divisions (channel default 20; backward_step uses
@@ -333,39 +339,74 @@ def cylinder():
     surface_size = float(param("surface_size", 0.014))
     near_size = float(param("near_size", 0.035))
     wake_size = float(param("wake_size", 0.07))
+    full_domain = bool(param("full_domain", False))
     d = diameter
     gmsh.model.add("cylinder")
     geo = gmsh.model.geo
     x_in, x_out, y_top, radius = -15.0 * d, 35.0 * d, 15.0 * d, 0.5 * d
-    p_in_bot = geo.addPoint(x_in, 0.0, 0.0)
-    p_cyl_left = geo.addPoint(-radius, 0.0, 0.0)
-    p_cyl_top = geo.addPoint(0.0, radius, 0.0)
-    p_cyl_right = geo.addPoint(radius, 0.0, 0.0)
-    p_out_bot = geo.addPoint(x_out, 0.0, 0.0)
-    p_out_top = geo.addPoint(x_out, y_top, 0.0)
-    p_in_top = geo.addPoint(x_in, y_top, 0.0)
+    y_bot = -15.0 * d if full_domain else 0.0
     centre = geo.addPoint(0.0, 0.0, 0.0)
-    sym_left = geo.addLine(p_in_bot, p_cyl_left)
-    arc_left = geo.addCircleArc(p_cyl_left, centre, p_cyl_top)
-    arc_right = geo.addCircleArc(p_cyl_top, centre, p_cyl_right)
-    sym_right = geo.addLine(p_cyl_right, p_out_bot)
-    outlet = geo.addLine(p_out_bot, p_out_top)
-    top = geo.addLine(p_out_top, p_in_top)
-    inlet = geo.addLine(p_in_top, p_in_bot)
-    loop = geo.addCurveLoop(
-        [sym_left, arc_left, arc_right, sym_right, outlet, top, inlet]
-    )
-    surface = geo.addPlaneSurface([loop])
-    geo.synchronize()
-    gmsh.model.addPhysicalGroup(1, [inlet], name="inlet")
-    gmsh.model.addPhysicalGroup(1, [outlet], name="outlet")
-    gmsh.model.addPhysicalGroup(1, [sym_left, sym_right], name="symmetry_bottom")
-    gmsh.model.addPhysicalGroup(1, [top], name="symmetry_top")
-    gmsh.model.addPhysicalGroup(1, [arc_left, arc_right], name="cylinder")
+    if full_domain:
+        # Full domain for vortex shedding: blockage D/30, symmetry on the
+        # far-field top/bottom, cylinder wall is the full circle.
+        p_in_bot = geo.addPoint(x_in, y_bot, 0.0)
+        p_out_bot = geo.addPoint(x_out, y_bot, 0.0)
+        p_out_top = geo.addPoint(x_out, y_top, 0.0)
+        p_in_top = geo.addPoint(x_in, y_top, 0.0)
+        p_cyl_left = geo.addPoint(-radius, 0.0, 0.0)
+        p_cyl_top = geo.addPoint(0.0, radius, 0.0)
+        p_cyl_right = geo.addPoint(radius, 0.0, 0.0)
+        p_cyl_bot = geo.addPoint(0.0, -radius, 0.0)
+        bottom = geo.addLine(p_in_bot, p_out_bot)
+        outlet = geo.addLine(p_out_bot, p_out_top)
+        top = geo.addLine(p_out_top, p_in_top)
+        inlet = geo.addLine(p_in_top, p_in_bot)
+        arc_tl = geo.addCircleArc(p_cyl_left, centre, p_cyl_top)
+        arc_tr = geo.addCircleArc(p_cyl_top, centre, p_cyl_right)
+        arc_br = geo.addCircleArc(p_cyl_right, centre, p_cyl_bot)
+        arc_bl = geo.addCircleArc(p_cyl_bot, centre, p_cyl_left)
+        outer = geo.addCurveLoop([bottom, outlet, top, inlet])
+        hole = geo.addCurveLoop([arc_tl, arc_tr, arc_br, arc_bl])
+        surface = geo.addPlaneSurface([outer, hole])
+        geo.synchronize()
+        gmsh.model.addPhysicalGroup(1, [inlet], name="inlet")
+        gmsh.model.addPhysicalGroup(1, [outlet], name="outlet")
+        gmsh.model.addPhysicalGroup(1, [bottom], name="symmetry_bottom")
+        gmsh.model.addPhysicalGroup(1, [top], name="symmetry_top")
+        gmsh.model.addPhysicalGroup(
+            1, [arc_tl, arc_tr, arc_br, arc_bl], name="cylinder"
+        )
+        arcs = [arc_tl, arc_tr, arc_br, arc_bl]
+    else:
+        p_in_bot = geo.addPoint(x_in, 0.0, 0.0)
+        p_cyl_left = geo.addPoint(-radius, 0.0, 0.0)
+        p_cyl_top = geo.addPoint(0.0, radius, 0.0)
+        p_cyl_right = geo.addPoint(radius, 0.0, 0.0)
+        p_out_bot = geo.addPoint(x_out, 0.0, 0.0)
+        p_out_top = geo.addPoint(x_out, y_top, 0.0)
+        p_in_top = geo.addPoint(x_in, y_top, 0.0)
+        sym_left = geo.addLine(p_in_bot, p_cyl_left)
+        arc_left = geo.addCircleArc(p_cyl_left, centre, p_cyl_top)
+        arc_right = geo.addCircleArc(p_cyl_top, centre, p_cyl_right)
+        sym_right = geo.addLine(p_cyl_right, p_out_bot)
+        outlet = geo.addLine(p_out_bot, p_out_top)
+        top = geo.addLine(p_out_top, p_in_top)
+        inlet = geo.addLine(p_in_top, p_in_bot)
+        loop = geo.addCurveLoop(
+            [sym_left, arc_left, arc_right, sym_right, outlet, top, inlet]
+        )
+        surface = geo.addPlaneSurface([loop])
+        geo.synchronize()
+        gmsh.model.addPhysicalGroup(1, [inlet], name="inlet")
+        gmsh.model.addPhysicalGroup(1, [outlet], name="outlet")
+        gmsh.model.addPhysicalGroup(1, [sym_left, sym_right], name="symmetry_bottom")
+        gmsh.model.addPhysicalGroup(1, [top], name="symmetry_top")
+        gmsh.model.addPhysicalGroup(1, [arc_left, arc_right], name="cylinder")
+        arcs = [arc_left, arc_right]
     gmsh.model.addPhysicalGroup(2, [surface], name="fluid")
     field = gmsh.model.mesh.field
     dist = field.add("Distance")
-    field.setNumbers(dist, "CurvesList", [arc_left, arc_right])
+    field.setNumbers(dist, "CurvesList", arcs)
     field.setNumber(dist, "Sampling", 400)
     threshold = field.add("Threshold")
     field.setNumber(threshold, "InField", dist)
@@ -378,7 +419,7 @@ def cylinder():
     field.setNumber(wake, "VOut", 0.9 * d)
     field.setNumber(wake, "XMin", -1.0 * d)
     field.setNumber(wake, "XMax", 9.0 * d)
-    field.setNumber(wake, "YMin", 0.0)
+    field.setNumber(wake, "YMin", -2.0 * d if full_domain else 0.0)
     field.setNumber(wake, "YMax", 2.0 * d)
     field.setNumber(wake, "Thickness", 1.5 * d)
     near = field.add("Box")
@@ -386,7 +427,7 @@ def cylinder():
     field.setNumber(near, "VOut", 0.9 * d)
     field.setNumber(near, "XMin", -1.6 * d)
     field.setNumber(near, "XMax", 2.2 * d)
-    field.setNumber(near, "YMin", 0.0)
+    field.setNumber(near, "YMin", -1.6 * d if full_domain else 0.0)
     field.setNumber(near, "YMax", 1.6 * d)
     field.setNumber(near, "Thickness", 0.8 * d)
     minimum = field.add("Min")
