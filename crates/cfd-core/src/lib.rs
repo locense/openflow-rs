@@ -5,18 +5,31 @@
 //! world happens only through data types ([`CaseDefinition`]) and callbacks /
 //! cancellation tokens ([`SolveControl`]).
 //!
-//! Phase 0 provides the shared case definition, structured errors and the
-//! solve-control contract. The steady/transient solvers land in Phase 1/4 on
-//! the unstructured face-based mesh path (plus a structured cavity solver kept
-//! only as an internal regression reference).
+//! Phase 1 provides the steady SIMPLE solver on the unstructured face-based
+//! mesh path (extended-stencil LSQ gradients, Venkatakrishnan-limited
+//! second-order upwind deferred correction, Rhie-Chow interpolation,
+//! BiCGSTAB momentum, PCG + IC(0) pressure, inletOutlet outlet
+//! stabilisation), Fluent-aligned post-processing, and a lean structured
+//! Van Leer TVD cavity solver kept only as an internal regression
+//! reference. Transient PIMPLE lands in Phase 4 on the same mesh path.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod case;
 pub mod error;
+pub mod gradient;
+pub mod linalg;
+pub mod mesh;
+pub mod postprocess;
+pub mod simple;
 pub mod solve_control;
+pub mod structured;
 
 pub use case::{CaseDefinition, MrfSettings, SolverKind, TimeScheme};
 pub use error::{CoreError, CoreResult};
+pub use linalg::PreconditionerKind;
+pub use mesh::{BoundaryCondition, Patch, UnstructuredMesh};
+pub use simple::{solve_steady, SteadyConfig, SteadyResult};
 pub use solve_control::{ProgressCallback, SolveControl, SolveProgress};
+pub use structured::{solve_structured_cavity, StructuredCavityConfig, StructuredCavityResult};

@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::linalg::PreconditionerKind;
 
 /// Which solver a case runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -78,6 +79,12 @@ pub struct CaseDefinition {
     pub inlet_velocity: [f64; 2],
     /// Relative tolerance of the inner pressure PCG iterations.
     pub pressure_inner_tolerance: f64,
+    /// Pressure preconditioner: IC(0) (default) or Jacobi (comparison).
+    pub pressure_preconditioner: PreconditionerKind,
+    /// Momentum under-relaxation factor (SIMPLE/PIMPLE).
+    pub momentum_under_relaxation: f64,
+    /// Pressure under-relaxation factor (SIMPLE/PIMPLE).
+    pub pressure_under_relaxation: f64,
     /// Venkatakrishnan limiter constant. `None` means "auto": 5.0 for steady
     /// cases, 1.0 for transient cases (see [`CaseDefinition::effective_limiter_k`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +116,9 @@ impl Default for CaseDefinition {
             dynamic_viscosity: 0.01,
             inlet_velocity: [1.0, 0.0],
             pressure_inner_tolerance: 0.05,
+            pressure_preconditioner: PreconditionerKind::Ic0,
+            momentum_under_relaxation: 0.7,
+            pressure_under_relaxation: 0.3,
             limiter_k: None,
             max_iterations: 1000,
             residual_tolerance: 1.0e-6,
@@ -178,6 +188,17 @@ impl CaseDefinition {
                 "pressure_inner_tolerance",
                 format!("must be in (0, 1), got {}", self.pressure_inner_tolerance),
             ));
+        }
+        for (field, value) in [
+            ("momentum_under_relaxation", self.momentum_under_relaxation),
+            ("pressure_under_relaxation", self.pressure_under_relaxation),
+        ] {
+            if !(value.is_finite() && value > 0.0 && value <= 1.0) {
+                return Err(CoreError::invalid_case(
+                    field,
+                    format!("must be in (0, 1], got {value}"),
+                ));
+            }
         }
         if let Some(k) = self.limiter_k {
             positive("limiter_k", k)?;

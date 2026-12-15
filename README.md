@@ -57,13 +57,37 @@ python3 -m venv .venv
 
 ## 当前状态
 
-**Phase 0 已验收（`v0.1.0`，2026-12-15）**：4-crate 骨架、共享
-`CaseDefinition`（toml/JSON 实测解析）、`SolveControl` 取消/进度契约、MCP
-模块拆分与工具目录、CI 与 `.gitignore` 已落地。门禁实测全绿：
-`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`
-（无警告）、`cargo test --workspace`（26 个测试全过）；经批准安装
-`libglu1-mesa` 后，`.venv` 内 Python 3.12.3 的 `gmsh 4.15.2` 与
-`matplotlib 3.11.2` 均可导入，且 Gmsh 单位方冒烟划网格成功（242 个二维单元）。
-环境与门禁明细见 [`validation/phase0.json`](validation/phase0.json)。
-求解器数值内核自 Phase 1 开始，未实现功能一律返回结构化 `NotImplemented`
-错误，不做假配置。
+**Phase 1 已验收（`v0.4.0`，2026-12-15）**：稳态双路径内核落地于
+`cfd-core`（零 I/O）：
+
+- 非结构化面基 `UnstructuredMesh` SIMPLE：扩展邻居模板 LSQ 梯度
+  （Tri3 误差收敛有单元测试）、Van Leer/二阶迎风延迟修正 +
+  Venkatakrishnan 限制器（稳态 `limiter_k=5.0`）、Rhie-Chow 插值、
+  过松弛非正交扩散分解、动量 BiCGSTAB、压力 PCG + CSR IC(0)
+  （仅下三角 `L`、对角偏移兜底，Jacobi 可切换）、默认
+  `pressure_inner_tolerance=0.05`、压力出口 `inletOutlet` 回流稳定化
+  与回流面诊断、与网格加密无关的残差归一化。强非正交网格
+  （>10°）自动启用 2 轮非正交校正器（38.7° 倾斜网格单校正器会发散，
+  实测后固化的经验）。
+- 结构化方腔基准（Van Leer TVD，仅内部回归对照）。
+- 后处理 `postprocess.rs`：`wall_force`（流体作用在壁面上，
+  顺流 `Fx>0`）、壁面法向有限差分切应力
+  `tau_w = mu (u_P-u_w)_parallel / d_perp`、质量守恒与出口回流诊断；
+  `wall_torque` 接口含 `-mu*omega` 曲率修正（Phase 5 验证）。
+
+量化验收（`scripts/validate_phase1.py` 可复现，明细见
+[`validation/phase1.json`](validation/phase1.json)，图见 `figures/`）：
+
+| 算例 | 结果 |
+|---|---|
+| Ghia 方腔 96×96 非结构化 Re=100/400/1000 | 残差 <1e-6；max\|Δu\| = 0.0033/0.0048/0.0102，max\|Δv\| = 0.0073/0.0025*/0.0043（*Re=400 剔除 Ghia 已知异常点 v(0.9063)=-0.23827，含该点 max\|Δv\|=0.145，如实记录） |
+| Ghia 方腔 96×96 结构化 Re=100/400/1000 | 残差 <1e-6；max\|Δu\| = 0.0033/0.0043/0.0086，max\|Δv\| = 0.0074/0.0024*/0.0043 |
+| 38.7° 倾斜方腔 Re=100（48×48） | 364 步收敛至 9.9e-7 |
+| AR=8 各向异性方腔 Re=100（16×128） | 两组均收敛 <1e-6（外迭代均为 1338）；压力内迭代/外步 IC(0)+0.05 为 16.6，Jacobi+0.01 为 339.3，**降低 20.4×** |
+| Poiseuille 管道 4×1（80×20） | 上下壁 `Fx` 均为正，总 `Fx=0.4776`（解析 0.48，误差 0.50%），质量相对不平衡 1.3e-8，出口回流面 0 |
+
+工程门禁：`cargo fmt --check`、`cargo clippy --workspace --all-targets
+-- -D warnings`、`cargo test --workspace` 全绿。Phase 0 环境与门禁明细见
+[`validation/phase0.json`](validation/phase0.json)。未实现功能
+（Gmsh 解析、VTU/PVD、MCP 协议层、瞬态、MRF）一律返回结构化
+`NotImplemented` 错误，不做假配置；自 Phase 2 起推进真实 Gmsh 几何验证。

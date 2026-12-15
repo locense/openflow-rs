@@ -1,0 +1,989 @@
+//! Steady SIMPLE solver on the unstructured face-based mesh.
+//!
+//! Collocated finite volumes with:
+//! - extended-stencil LSQ gradients ([`crate::gradient`]),
+//! - second-order upwind deferred correction limited by the
+//!   Venkatakrishnan limiter (steady default `limiter_k = 5.0`),
+//! - Rhie-Chow face interpolation (no pressure checkerboarding),
+//! - over-relaxed non-orthogonal diffusion decomposition,
+//! - momentum BiCGSTAB, pressure-correction PCG with CSR IC(0)
+//!   (Jacobi switchable), inner relative tolerance default 0.05,
+//! - pressure-outlet `inletOutlet` backflow stabilisation,
+//! - mesh-refinement-independent residual normalisation.
+//!
+//! All workspaces are allocated once before the iteration loop; assembly,
+//! gradient evaluation, linear solves and flux correction allocate nothing.
+
+use std::sync::Arc;
+
+use crate::case::CaseDefinition;
+use crate::error::{CoreError, CoreResult};
+use crate::gradient::{compute_limiter, pressure_boundary_values, LsqGradient};
+use crate::linalg::{
+    bicgstab, pcg, BicgstabWorkspace, CsrMatrix, Ic0Preconditioner, JacobiPreconditioner,
+    PcgWorkspace, PreconditionerKind,
+};
+use crate::mesh::{BoundaryCondition, UnstructuredMesh};
+use crate::solve_control::{SolveControl, SolveProgress};
+
+/// Spatially varying inlet velocity profile `u(x)`.
+pub type InletProfile = Arc<dyn Fn([f64; 2]) -> [f64; 2] + Send + Sync>;
+
+/// Configuration of the steady SIMPLE solver.
+#[derive(Clone)]
+pub struct SteadyConfig {
+    /// Density rho.
+    pub density: f64,
+    /// Dynamic viscosity mu.
+    pub viscosity: f64,
+    /// Venkatakrishnan limiter constant (steady default 5.0).
+    pub limiter_k: f64,
+    /// Relative tolerance of the inner pressure PCG (default 0.05).
+    pub pressure_inner_tolerance: f64,
+    /// Pressure preconditioner (IC(0) default, Jacobi for comparison).
+    pub preconditioner: PreconditionerKind,
+    /// Momentum under-relaxation factor.
+    pub momentum_under_relaxation: f64,
+    /// Pressure under-relaxation factor.
+    pub pressure_under_relaxation: f64,
+    /// Maximum outer (SIMPLE) iterations.
+    pub max_iterations: usize,
+    /// Normalised-residual convergence target.
+    pub residual_tolerance: f64,
+    /// Reference velocity for residual normalisation.
+    pub reference_velocity: f64,
+    /// Relative tolerance of the inner momentum BiCGSTAB.
+    pub momentum_inner_tolerance: f64,
+    /// Non-orthogonal corrector loops per outer iteration (>= 1).
+    pub non_orthogonal_correctors: usize,
+    /// Optional spatially varying inlet profile (overrides patch velocity).
+    pub inlet_profile: Option<InletProfile>,
+    /// Initial velocity field value.
+    pub initial_velocity: [f64; 2],
+}
+
+impl Default for SteadyConfig {
+    fn default() -> Self {
+        Self {
+            density: 1.0,
+            viscosity: 0.01,
+            limiter_k: 5.0,
+            pressure_inner_tolerance: 0.05,
+            preconditioner: PreconditionerKind::Ic0,
+            momentum_under_relaxation: 0.7,
+            pressure_under_relaxation: 0.3,
+            max_iterations: 5000,
+            residual_tolerance: 1.0e-6,
+            reference_velocity: 1.0,
+            momentum_inner_tolerance: 1.0e-4,
+            non_orthogonal_correctors: 1,
+            inlet_profile: None,
+            initial_velocity: [0.0, 0.0],
+        }
+    }
+}
+
+impl SteadyConfig {
+    /// Build from the shared declarative case definition so CLI and MCP see
+    /// identical defaults.
+    pub fn from_case(case: &CaseDefinition, reference_velocity: f64) -> Self {
+        Self {
+            density: case.density,
+            viscosity: case.dynamic_viscosity,
+            limiter_k: case.effective_limiter_k(),
+            pressure_inner_tolerance: case.pressure_inner_tolerance,
+            preconditioner: case.pressure_preconditioner,
+            momentum_under_relaxation: case.momentum_under_relaxation,
+            pressure_under_relaxation: case.pressure_under_relaxation,
+            max_iterations: case.max_iterations as usize,
+            residual_tolerance: case.residual_tolerance,
+            reference_velocity,
+            ..Self::default()
+        }
+    }
+
+    fn validate(&self) -> CoreResult<()> {
+        let checks = [
+            ("density", self.density),
+            ("viscosity", self.viscosity),
+            ("limiter_k", self.limiter_k),
+            ("reference_velocity", self.reference_velocity),
+        ];
+        for (name, value) in checks {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(CoreError::Numerical(format!(
+                    "steady config: {name} must be finite and > 0, got {value}"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("momentum_under_relaxation", self.momentum_under_relaxation),
+            ("pressure_under_relaxation", self.pressure_under_relaxation),
+        ] {
+            if !(value > 0.0 && value <= 1.0) {
+                return Err(CoreError::Numerical(format!(
+                    "steady config: {name} must be in (0, 1], got {value}"
+                )));
+            }
+        }
+        if self.max_iterations == 0 || self.non_orthogonal_correctors == 0 {
+            return Err(CoreError::Numerical(
+                "steady config: iteration counts must be > 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Normalised residuals at one outer iteration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Residuals {
+    /// Outer iteration (1-based).
+    pub iteration: usize,
+    /// Continuity residual (mesh-independent normalisation).
+    pub continuity: f64,
+    /// x-momentum residual.
+    pub momentum_u: f64,
+    /// y-momentum residual.
+    pub momentum_v: f64,
+    /// Maximum of the three.
+    pub overall: f64,
+}
+
+/// Outlet backflow diagnostics (`inletOutlet` stabilisation statistics).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BackflowDiagnostics {
+    /// Number of pressure-outlet faces.
+    pub outlet_faces: usize,
+    /// Outlet faces with reversed flux `F_f < 0`.
+    pub backflow_faces: usize,
+    /// `backflow_faces / outlet_faces` (0 when there is no outlet).
+    pub backflow_fraction: f64,
+    /// Area-weighted backflow fraction.
+    pub backflow_area_fraction: f64,
+}
+
+/// Result of a steady solve.
+#[derive(Debug, Clone)]
+pub struct SteadyResult {
+    /// Cell-centred x-velocity.
+    pub u: Vec<f64>,
+    /// Cell-centred y-velocity.
+    pub v: Vec<f64>,
+    /// Cell-centred pressure.
+    pub p: Vec<f64>,
+    /// Face mass fluxes `F_f = rho U_f . Sf` (owner -> neighbour).
+    pub face_flux: Vec<f64>,
+    /// Outer iterations performed.
+    pub iterations: usize,
+    /// Whether the residual target was reached.
+    pub converged: bool,
+    /// Residual history (one entry per outer iteration).
+    pub residual_history: Vec<Residuals>,
+    /// Total inner PCG iterations over the whole solve.
+    pub pressure_inner_iterations: usize,
+    /// Total inner BiCGSTAB iterations (both components).
+    pub momentum_inner_iterations: usize,
+    /// Outlet backflow diagnostics at the final state.
+    pub backflow: BackflowDiagnostics,
+    /// Non-orthogonal corrector loops actually used per outer iteration
+    /// (auto-escalated to at least 2 on strongly non-orthogonal meshes).
+    pub non_orthogonal_correctors_used: usize,
+}
+
+impl SteadyResult {
+    /// Final residuals, if any iteration ran.
+    pub fn final_residuals(&self) -> Option<Residuals> {
+        self.residual_history.last().copied()
+    }
+}
+
+/// Pre-allocated solver workspace (no allocation inside the iteration loop).
+struct Workspace {
+    lsq: LsqGradient,
+    mom_matrix: CsrMatrix,
+    p_matrix: CsrMatrix,
+    /// For each face: matrix positions (owner->neighbour, neighbour->owner)
+    /// in the shared sparsity pattern, `usize::MAX` on the boundary.
+    face_pos: Vec<[usize; 2]>,
+    rhs_u: Vec<f64>,
+    rhs_v: Vec<f64>,
+    rhs_p: Vec<f64>,
+    grad_u: Vec<[f64; 2]>,
+    grad_v: Vec<[f64; 2]>,
+    grad_p: Vec<[f64; 2]>,
+    grad_pcorr: Vec<[f64; 2]>,
+    limiter_u: Vec<f64>,
+    limiter_v: Vec<f64>,
+    bnd_u: Vec<f64>,
+    bnd_v: Vec<f64>,
+    bnd_p: Vec<f64>,
+    bnd_pcorr: Vec<f64>,
+    d_cell: Vec<f64>,
+    imbalance: Vec<f64>,
+    p_corr: Vec<f64>,
+    tmp: Vec<f64>,
+    bicg_ws: BicgstabWorkspace,
+    pcg_ws: PcgWorkspace,
+    ic0: Ic0Preconditioner,
+    jacobi_mom: JacobiPreconditioner,
+    jacobi_p: JacobiPreconditioner,
+}
+
+impl Workspace {
+    fn new(mesh: &UnstructuredMesh) -> CoreResult<Self> {
+        let n = mesh.n_cells();
+        let mut rows: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for p in 0..n {
+            let mut row = vec![p];
+            row.extend_from_slice(mesh.cell_neighbours(p));
+            rows.push(row);
+        }
+        let mom_matrix = CsrMatrix::from_row_columns(&rows)?;
+        let p_matrix = CsrMatrix::from_row_columns(&rows)?;
+        let mut face_pos = Vec::with_capacity(mesh.n_faces());
+        for face in mesh.faces() {
+            match face.neighbour {
+                Some(nb) => {
+                    let a = mom_matrix.entry_index(face.owner, nb).ok_or_else(|| {
+                        CoreError::Numerical("missing owner-neighbour matrix entry".to_owned())
+                    })?;
+                    let b = mom_matrix.entry_index(nb, face.owner).ok_or_else(|| {
+                        CoreError::Numerical("missing neighbour-owner matrix entry".to_owned())
+                    })?;
+                    face_pos.push([a, b]);
+                }
+                None => face_pos.push([usize::MAX, usize::MAX]),
+            }
+        }
+        let nf = mesh.n_faces();
+        Ok(Self {
+            lsq: LsqGradient::new(mesh)?,
+            ic0: Ic0Preconditioner::new(&p_matrix),
+            mom_matrix,
+            p_matrix,
+            face_pos,
+            rhs_u: vec![0.0; n],
+            rhs_v: vec![0.0; n],
+            rhs_p: vec![0.0; n],
+            grad_u: vec![[0.0, 0.0]; n],
+            grad_v: vec![[0.0, 0.0]; n],
+            grad_p: vec![[0.0, 0.0]; n],
+            grad_pcorr: vec![[0.0, 0.0]; n],
+            limiter_u: vec![1.0; n],
+            limiter_v: vec![1.0; n],
+            bnd_u: vec![0.0; nf],
+            bnd_v: vec![0.0; nf],
+            bnd_p: vec![0.0; nf],
+            bnd_pcorr: vec![0.0; nf],
+            d_cell: vec![0.0; n],
+            imbalance: vec![0.0; n],
+            p_corr: vec![0.0; n],
+            tmp: vec![0.0; n],
+            bicg_ws: BicgstabWorkspace::new(n),
+            pcg_ws: PcgWorkspace::new(n),
+            jacobi_mom: JacobiPreconditioner::new(n),
+            jacobi_p: JacobiPreconditioner::new(n),
+        })
+    }
+}
+
+fn boundary_velocity(
+    mesh: &UnstructuredMesh,
+    config: &SteadyConfig,
+    face_id: usize,
+) -> Option<[f64; 2]> {
+    let face = &mesh.faces()[face_id];
+    let patch = face.patch?;
+    match mesh.patches()[patch].bc {
+        BoundaryCondition::Wall { velocity } => Some(velocity),
+        BoundaryCondition::Inlet { velocity } => Some(match &config.inlet_profile {
+            Some(profile) => profile(face.centre),
+            None => velocity,
+        }),
+        // Symmetry: zero normal flux but tangential velocity is extrapolated,
+        // so no Dirichlet value is supplied for gradients/reconstruction.
+        BoundaryCondition::Symmetry => None,
+        BoundaryCondition::PressureOutlet { .. } => None,
+    }
+}
+
+/// Assemble the momentum matrix and right-hand sides for the current fields.
+///
+/// Equation per cell: `sum_f F_f u_f - sum_f mu Sf.grad(u)_f = -sum_f p_f Sf`
+/// with upwind-implicit convection, deferred second-order correction, and
+/// over-relaxed non-orthogonal diffusion decomposition.
+#[allow(clippy::too_many_arguments)]
+fn assemble_momentum(
+    mesh: &UnstructuredMesh,
+    config: &SteadyConfig,
+    ws: &mut Workspace,
+    p: &[f64],
+    face_flux: &[f64],
+) {
+    let mu = config.viscosity;
+    ws.mom_matrix.zero_values();
+    for i in 0..mesh.n_cells() {
+        ws.rhs_u[i] = 0.0;
+        ws.rhs_v[i] = 0.0;
+    }
+    let centres = mesh.cell_centres();
+    for (fi, face) in mesh.faces().iter().enumerate() {
+        let owner = face.owner;
+        let f = face_flux[fi];
+        match face.neighbour {
+            Some(nb) => {
+                // Pressure source -p_f Sf (owner) / +p_f Sf (neighbour).
+                let p_f = face.interp_g * p[owner] + (1.0 - face.interp_g) * p[nb];
+                ws.rhs_u[owner] -= p_f * face.sf[0];
+                ws.rhs_v[owner] -= p_f * face.sf[1];
+                ws.rhs_u[nb] += p_f * face.sf[0];
+                ws.rhs_v[nb] += p_f * face.sf[1];
+
+                let diff = mu * face.alpha;
+                let [pos_on, pos_no] = ws.face_pos[fi];
+                let diag_o = ws.mom_matrix.diag_pos(owner);
+                let diag_n = ws.mom_matrix.diag_pos(nb);
+                // Convection (upwind implicit) + orthogonal diffusion.
+                ws.mom_matrix.add_at(diag_o, f.max(0.0) + diff);
+                ws.mom_matrix.add_at(pos_on, f.min(0.0) - diff);
+                ws.mom_matrix.add_at(diag_n, (-f).max(0.0) + diff);
+                ws.mom_matrix.add_at(pos_no, (-f).min(0.0) - diff);
+                // Explicit non-orthogonal diffusion correction.
+                let g = face.interp_g;
+                let gu_f = [
+                    g * ws.grad_u[owner][0] + (1.0 - g) * ws.grad_u[nb][0],
+                    g * ws.grad_u[owner][1] + (1.0 - g) * ws.grad_u[nb][1],
+                ];
+                let gv_f = [
+                    g * ws.grad_v[owner][0] + (1.0 - g) * ws.grad_v[nb][0],
+                    g * ws.grad_v[owner][1] + (1.0 - g) * ws.grad_v[nb][1],
+                ];
+                let corr_u = mu * (face.k[0] * gu_f[0] + face.k[1] * gu_f[1]);
+                let corr_v = mu * (face.k[0] * gv_f[0] + face.k[1] * gv_f[1]);
+                ws.rhs_u[owner] += corr_u;
+                ws.rhs_v[owner] += corr_v;
+                ws.rhs_u[nb] -= corr_u;
+                ws.rhs_v[nb] -= corr_v;
+                // Deferred second-order upwind correction (limited).
+                let up = if f >= 0.0 { owner } else { nb };
+                let dx = face.centre[0] - centres[up][0];
+                let dy = face.centre[1] - centres[up][1];
+                let du = ws.limiter_u[up] * (ws.grad_u[up][0] * dx + ws.grad_u[up][1] * dy);
+                let dv = ws.limiter_v[up] * (ws.grad_v[up][0] * dx + ws.grad_v[up][1] * dy);
+                ws.rhs_u[owner] -= f * du;
+                ws.rhs_v[owner] -= f * dv;
+                ws.rhs_u[nb] += f * du;
+                ws.rhs_v[nb] += f * dv;
+            }
+            None => {
+                let patch = face.patch.unwrap_or(0);
+                let bc = mesh.patches()[patch].bc;
+                let p_f = match bc {
+                    BoundaryCondition::PressureOutlet { pressure } => pressure,
+                    _ => p[owner],
+                };
+                ws.rhs_u[owner] -= p_f * face.sf[0];
+                ws.rhs_v[owner] -= p_f * face.sf[1];
+                let diag_o = ws.mom_matrix.diag_pos(owner);
+                match bc {
+                    BoundaryCondition::Wall { .. } | BoundaryCondition::Inlet { .. } => {
+                        let ub = boundary_velocity(mesh, config, fi).unwrap_or([0.0, 0.0]);
+                        // Known convective flux.
+                        ws.rhs_u[owner] -= f * ub[0];
+                        ws.rhs_v[owner] -= f * ub[1];
+                        // Dirichlet diffusion (wall-normal finite difference
+                        // coefficient mu*alpha = mu*area/d_perp on orthogonal
+                        // faces) + non-orthogonal correction.
+                        let diff = mu * face.alpha;
+                        ws.mom_matrix.add_at(diag_o, diff);
+                        ws.rhs_u[owner] += diff * ub[0]
+                            + mu * (face.k[0] * ws.grad_u[owner][0]
+                                + face.k[1] * ws.grad_u[owner][1]);
+                        ws.rhs_v[owner] += diff * ub[1]
+                            + mu * (face.k[0] * ws.grad_v[owner][0]
+                                + face.k[1] * ws.grad_v[owner][1]);
+                    }
+                    BoundaryCondition::PressureOutlet { .. } => {
+                        if f >= 0.0 {
+                            // Outflow: upwind implicit + deferred correction.
+                            ws.mom_matrix.add_at(diag_o, f);
+                            let dx = face.centre[0] - centres[owner][0];
+                            let dy = face.centre[1] - centres[owner][1];
+                            let du = ws.limiter_u[owner]
+                                * (ws.grad_u[owner][0] * dx + ws.grad_u[owner][1] * dy);
+                            let dv = ws.limiter_v[owner]
+                                * (ws.grad_v[owner][0] * dx + ws.grad_v[owner][1] * dy);
+                            ws.rhs_u[owner] -= f * du;
+                            ws.rhs_v[owner] -= f * dv;
+                        }
+                        // Backflow (f < 0): inletOutlet sets the inflow
+                        // velocity to zero, so the known convective term
+                        // f * 0 contributes nothing and no diagonal is added.
+                        // This is the stabilisation that prevents a strong
+                        // vortex leaving the outlet from injecting the
+                        // extrapolated interior velocity back upstream.
+                    }
+                    BoundaryCondition::Symmetry => {
+                        // Zero flux, zero normal gradient: nothing to add.
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cell_imbalance(mesh: &UnstructuredMesh, face_flux: &[f64], out: &mut [f64]) {
+    for v in out.iter_mut() {
+        *v = 0.0;
+    }
+    for (fi, face) in mesh.faces().iter().enumerate() {
+        out[face.owner] += face_flux[fi];
+        if let Some(nb) = face.neighbour {
+            out[nb] -= face_flux[fi];
+        }
+    }
+}
+
+/// Rhie-Chow face mass fluxes from the current velocity/pressure fields.
+fn rhie_chow_flux(
+    mesh: &UnstructuredMesh,
+    config: &SteadyConfig,
+    ws: &Workspace,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    face_flux: &mut [f64],
+) {
+    let rho = config.density;
+    for (fi, face) in mesh.faces().iter().enumerate() {
+        let owner = face.owner;
+        match face.neighbour {
+            Some(nb) => {
+                let g = face.interp_g;
+                let u_f = [
+                    g * u[owner] + (1.0 - g) * u[nb],
+                    g * v[owner] + (1.0 - g) * v[nb],
+                ];
+                let d_f = g * ws.d_cell[owner] + (1.0 - g) * ws.d_cell[nb];
+                let grad_p_f = [
+                    g * ws.grad_p[owner][0] + (1.0 - g) * ws.grad_p[nb][0],
+                    g * ws.grad_p[owner][1] + (1.0 - g) * ws.grad_p[nb][1],
+                ];
+                let n = [face.sf[0] / face.area, face.sf[1] / face.area];
+                let n_dot_d = n[0] * face.d[0] + n[1] * face.d[1];
+                let lambda = ((p[nb] - p[owner])
+                    - (grad_p_f[0] * face.d[0] + grad_p_f[1] * face.d[1]))
+                    / n_dot_d;
+                let u_rc = [u_f[0] - d_f * lambda * n[0], u_f[1] - d_f * lambda * n[1]];
+                face_flux[fi] = rho * (u_rc[0] * face.sf[0] + u_rc[1] * face.sf[1]);
+            }
+            None => {
+                let patch = face.patch.unwrap_or(0);
+                match mesh.patches()[patch].bc {
+                    BoundaryCondition::Wall { .. } | BoundaryCondition::Inlet { .. } => {
+                        let ub = boundary_velocity(mesh, config, fi).unwrap_or([0.0, 0.0]);
+                        face_flux[fi] = rho * (ub[0] * face.sf[0] + ub[1] * face.sf[1]);
+                    }
+                    BoundaryCondition::Symmetry => {
+                        face_flux[fi] = 0.0;
+                    }
+                    BoundaryCondition::PressureOutlet { pressure } => {
+                        let n = [face.sf[0] / face.area, face.sf[1] / face.area];
+                        let n_dot_d = n[0] * face.d[0] + n[1] * face.d[1];
+                        let lambda = ((pressure - p[owner])
+                            - (ws.grad_p[owner][0] * face.d[0] + ws.grad_p[owner][1] * face.d[1]))
+                            / n_dot_d;
+                        let u_rc = [
+                            u[owner] - ws.d_cell[owner] * lambda * n[0],
+                            v[owner] - ws.d_cell[owner] * lambda * n[1],
+                        ];
+                        face_flux[fi] = rho * (u_rc[0] * face.sf[0] + u_rc[1] * face.sf[1]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Assemble the pressure-correction system `A p' = rhs`.
+///
+/// `grad_pcorr` holds the explicit non-orthogonal correction gradient
+/// (zero on the first corrector loop).
+fn assemble_pressure_correction(
+    mesh: &UnstructuredMesh,
+    config: &SteadyConfig,
+    ws: &mut Workspace,
+    face_flux: &[f64],
+) {
+    let rho = config.density;
+    ws.p_matrix.zero_values();
+    cell_imbalance(mesh, face_flux, &mut ws.imbalance);
+    for i in 0..mesh.n_cells() {
+        ws.rhs_p[i] = -ws.imbalance[i];
+    }
+    let mut has_outlet = false;
+    for (fi, face) in mesh.faces().iter().enumerate() {
+        let owner = face.owner;
+        match face.neighbour {
+            Some(nb) => {
+                let g = face.interp_g;
+                let d_f = g * ws.d_cell[owner] + (1.0 - g) * ws.d_cell[nb];
+                let coeff = rho * d_f * face.alpha;
+                let [pos_on, pos_no] = ws.face_pos[fi];
+                let diag_o = ws.p_matrix.diag_pos(owner);
+                let diag_n = ws.p_matrix.diag_pos(nb);
+                ws.p_matrix.add_at(diag_o, coeff);
+                ws.p_matrix.add_at(pos_on, -coeff);
+                ws.p_matrix.add_at(diag_n, coeff);
+                ws.p_matrix.add_at(pos_no, -coeff);
+                let grad_f = [
+                    g * ws.grad_pcorr[owner][0] + (1.0 - g) * ws.grad_pcorr[nb][0],
+                    g * ws.grad_pcorr[owner][1] + (1.0 - g) * ws.grad_pcorr[nb][1],
+                ];
+                let corr = rho * d_f * (face.k[0] * grad_f[0] + face.k[1] * grad_f[1]);
+                ws.rhs_p[owner] += corr;
+                ws.rhs_p[nb] -= corr;
+            }
+            None => {
+                let patch = face.patch.unwrap_or(0);
+                if let BoundaryCondition::PressureOutlet { .. } = mesh.patches()[patch].bc {
+                    has_outlet = true;
+                    let coeff = rho * ws.d_cell[owner] * face.alpha;
+                    let diag_o = ws.p_matrix.diag_pos(owner);
+                    ws.p_matrix.add_at(diag_o, coeff);
+                    ws.rhs_p[owner] += rho
+                        * ws.d_cell[owner]
+                        * (face.k[0] * ws.grad_pcorr[owner][0]
+                            + face.k[1] * ws.grad_pcorr[owner][1]);
+                }
+            }
+        }
+    }
+    if !has_outlet {
+        // Closed domain: pressure level is undetermined. Anchor cell 0 with
+        // a symmetric penalty beta * e0 e0^T (keeps the matrix SPD for PCG,
+        // unlike row replacement). The mean pressure is also removed after
+        // each update.
+        let diag0 = ws.p_matrix.diag_pos(0);
+        let beta = ws.p_matrix.value_at(diag0).abs().max(1.0e-30);
+        ws.p_matrix.add_at(diag0, beta);
+    }
+}
+
+/// Apply the pressure-correction flux update to `face_flux`.
+fn correct_flux(
+    mesh: &UnstructuredMesh,
+    config: &SteadyConfig,
+    ws: &Workspace,
+    face_flux: &mut [f64],
+) {
+    let rho = config.density;
+    for (fi, face) in mesh.faces().iter().enumerate() {
+        let owner = face.owner;
+        match face.neighbour {
+            Some(nb) => {
+                let g = face.interp_g;
+                let d_f = g * ws.d_cell[owner] + (1.0 - g) * ws.d_cell[nb];
+                let grad_f = [
+                    g * ws.grad_pcorr[owner][0] + (1.0 - g) * ws.grad_pcorr[nb][0],
+                    g * ws.grad_pcorr[owner][1] + (1.0 - g) * ws.grad_pcorr[nb][1],
+                ];
+                face_flux[fi] -= rho
+                    * d_f
+                    * (face.alpha * (ws.p_corr[nb] - ws.p_corr[owner])
+                        + face.k[0] * grad_f[0]
+                        + face.k[1] * grad_f[1]);
+            }
+            None => {
+                let patch = face.patch.unwrap_or(0);
+                if let BoundaryCondition::PressureOutlet { .. } = mesh.patches()[patch].bc {
+                    face_flux[fi] -= rho
+                        * ws.d_cell[owner]
+                        * (face.alpha * (0.0 - ws.p_corr[owner])
+                            + face.k[0] * ws.grad_pcorr[owner][0]
+                            + face.k[1] * ws.grad_pcorr[owner][1]);
+                }
+            }
+        }
+    }
+}
+
+/// Solve a steady case with SIMPLE. See module documentation.
+pub fn solve_steady(
+    mesh: &UnstructuredMesh,
+    config: &SteadyConfig,
+    control: &SolveControl,
+) -> CoreResult<SteadyResult> {
+    config.validate()?;
+    let n = mesh.n_cells();
+    let mut ws = Workspace::new(mesh)?;
+    let mut u = vec![config.initial_velocity[0]; n];
+    let mut v = vec![config.initial_velocity[1]; n];
+    let mut p = vec![0.0; n];
+    let mut face_flux = vec![0.0; mesh.n_faces()];
+    // Initial fluxes from the initial velocity (boundary-exact).
+    for (fi, face) in mesh.faces().iter().enumerate() {
+        face_flux[fi] = match face.neighbour {
+            Some(nb) => {
+                let g = face.interp_g;
+                let u_f = [
+                    g * u[face.owner] + (1.0 - g) * u[nb],
+                    g * v[face.owner] + (1.0 - g) * v[nb],
+                ];
+                config.density * (u_f[0] * face.sf[0] + u_f[1] * face.sf[1])
+            }
+            None => {
+                let ub =
+                    boundary_velocity(mesh, config, fi).unwrap_or([u[face.owner], v[face.owner]]);
+                config.density * (ub[0] * face.sf[0] + ub[1] * face.sf[1])
+            }
+        };
+    }
+
+    // On strongly non-orthogonal meshes a single pressure-correction pass
+    // leaves the explicit non-orthogonal flux correction inconsistent with
+    // the solved system and the iteration can diverge (observed at 38.7
+    // degrees); two corrector loops are the standard remedy and are
+    // therefore enforced automatically above 10 degrees.
+    let effective_correctors = if mesh.max_non_orthogonality_deg() > 10.0 {
+        config.non_orthogonal_correctors.max(2)
+    } else {
+        config.non_orthogonal_correctors
+    };
+    let has_outlet = mesh
+        .patches()
+        .iter()
+        .any(|patch| matches!(patch.bc, BoundaryCondition::PressureOutlet { .. }));
+    let mut history: Vec<Residuals> = Vec::new();
+    let mut pressure_inner_total = 0usize;
+    let mut momentum_inner_total = 0usize;
+    let mut converged = false;
+    let mut iterations_done = 0usize;
+
+    for iteration in 1..=config.max_iterations {
+        control.check_cancelled()?;
+        iterations_done = iteration;
+
+        // Gradients + limiters for the current fields.
+        for (fi, face) in mesh.faces().iter().enumerate() {
+            if face.patch.is_some() {
+                match boundary_velocity(mesh, config, fi) {
+                    Some(ub) => {
+                        ws.bnd_u[fi] = ub[0];
+                        ws.bnd_v[fi] = ub[1];
+                    }
+                    None => {
+                        ws.bnd_u[fi] = u[face.owner];
+                        ws.bnd_v[fi] = v[face.owner];
+                    }
+                }
+            }
+        }
+        pressure_boundary_values(mesh, &p, &mut ws.bnd_p);
+        ws.lsq.compute(&u, &ws.bnd_u, &mut ws.grad_u);
+        ws.lsq.compute(&v, &ws.bnd_v, &mut ws.grad_v);
+        ws.lsq.compute(&p, &ws.bnd_p, &mut ws.grad_p);
+        compute_limiter(
+            mesh,
+            &u,
+            &ws.bnd_u,
+            &ws.grad_u,
+            config.limiter_k,
+            &mut ws.limiter_u,
+        );
+        compute_limiter(
+            mesh,
+            &v,
+            &ws.bnd_v,
+            &ws.grad_v,
+            config.limiter_k,
+            &mut ws.limiter_v,
+        );
+
+        assemble_momentum(mesh, config, &mut ws, &p, &face_flux);
+
+        // --- Residuals (mesh-refinement-independent normalisation) ---
+        cell_imbalance(mesh, &face_flux, &mut ws.imbalance);
+        let sum_abs_flux: f64 = face_flux.iter().map(|f| f.abs()).sum();
+        let flux_scale = sum_abs_flux
+            .max(config.density * config.reference_velocity * mesh.total_area().sqrt() * 1.0e-12);
+        let continuity: f64 = ws.imbalance.iter().map(|x| x.abs()).sum::<f64>() / flux_scale;
+        ws.mom_matrix.matvec(&u, &mut ws.tmp);
+        let mut res_u = 0.0;
+        let mut mom_scale = 0.0;
+        for i in 0..n {
+            res_u += (ws.tmp[i] - ws.rhs_u[i]).abs();
+            mom_scale += ws.mom_matrix.diag(i).abs() * config.reference_velocity;
+        }
+        ws.mom_matrix.matvec(&v, &mut ws.tmp);
+        let mut res_v = 0.0;
+        for i in 0..n {
+            res_v += (ws.tmp[i] - ws.rhs_v[i]).abs();
+        }
+        let momentum_u = res_u / mom_scale.max(1.0e-300);
+        let momentum_v = res_v / mom_scale.max(1.0e-300);
+        let overall = continuity.max(momentum_u).max(momentum_v);
+        history.push(Residuals {
+            iteration,
+            continuity,
+            momentum_u,
+            momentum_v,
+            overall,
+        });
+        control.report_progress(SolveProgress {
+            iteration: iteration as u64,
+            residual: Some(overall),
+            fraction: None,
+        });
+        if !overall.is_finite() {
+            return Err(CoreError::Numerical(format!(
+                "steady SIMPLE diverged at iteration {iteration} (residual {overall})"
+            )));
+        }
+        if overall < config.residual_tolerance {
+            converged = true;
+            break;
+        }
+        if iteration == config.max_iterations {
+            break;
+        }
+
+        // --- Momentum solves with under-relaxation ---
+        let alpha_u = config.momentum_under_relaxation;
+        for i in 0..n {
+            let diag_pos = ws.mom_matrix.diag_pos(i);
+            let diag = ws.mom_matrix.value_at(diag_pos);
+            ws.d_cell[i] = mesh.cell_volumes()[i] * alpha_u / diag;
+            ws.mom_matrix.set_at(diag_pos, diag / alpha_u);
+            let relax = (1.0 - alpha_u) / alpha_u * diag;
+            ws.rhs_u[i] += relax * u[i];
+            ws.rhs_v[i] += relax * v[i];
+        }
+        ws.jacobi_mom.factorize(&ws.mom_matrix)?;
+        let max_inner = (10 * n).max(1000);
+        let rep_u = bicgstab(
+            &ws.mom_matrix,
+            &ws.rhs_u,
+            &mut u,
+            config.momentum_inner_tolerance,
+            max_inner,
+            &mut ws.bicg_ws,
+            &ws.jacobi_mom,
+        )?;
+        let rep_v = bicgstab(
+            &ws.mom_matrix,
+            &ws.rhs_v,
+            &mut v,
+            config.momentum_inner_tolerance,
+            max_inner,
+            &mut ws.bicg_ws,
+            &ws.jacobi_mom,
+        )?;
+        momentum_inner_total += rep_u.iterations + rep_v.iterations;
+
+        // --- Rhie-Chow flux + pressure correction ---
+        rhie_chow_flux(mesh, config, &ws, &u, &v, &p, &mut face_flux);
+        for g in ws.grad_pcorr.iter_mut() {
+            *g = [0.0, 0.0];
+        }
+        for val in ws.p_corr.iter_mut() {
+            *val = 0.0;
+        }
+        for _corrector in 0..effective_correctors {
+            assemble_pressure_correction(mesh, config, &mut ws, &face_flux);
+            let rep = match config.preconditioner {
+                PreconditionerKind::Ic0 => {
+                    ws.ic0.factorize(&ws.p_matrix)?;
+                    let ic0 = &ws.ic0;
+                    pcg(
+                        &ws.p_matrix,
+                        &ws.rhs_p,
+                        &mut ws.p_corr,
+                        config.pressure_inner_tolerance,
+                        max_inner,
+                        &mut ws.pcg_ws,
+                        |r, z| ic0.solve(r, z),
+                    )?
+                }
+                PreconditionerKind::Jacobi => {
+                    ws.jacobi_p.factorize(&ws.p_matrix)?;
+                    let jac = &ws.jacobi_p;
+                    pcg(
+                        &ws.p_matrix,
+                        &ws.rhs_p,
+                        &mut ws.p_corr,
+                        config.pressure_inner_tolerance,
+                        max_inner,
+                        &mut ws.pcg_ws,
+                        |r, z| jac.solve(r, z),
+                    )?
+                }
+            };
+            pressure_inner_total += rep.iterations;
+            // Gradient of p' for velocity/flux correction and the next
+            // non-orthogonal corrector.
+            for (fi, face) in mesh.faces().iter().enumerate() {
+                if let Some(patch) = face.patch {
+                    ws.bnd_pcorr[fi] = match mesh.patches()[patch].bc {
+                        BoundaryCondition::PressureOutlet { .. } => 0.0,
+                        _ => ws.p_corr[face.owner],
+                    };
+                }
+            }
+            ws.lsq
+                .compute(&ws.p_corr, &ws.bnd_pcorr, &mut ws.grad_pcorr);
+        }
+        correct_flux(mesh, config, &ws, &mut face_flux);
+        for i in 0..n {
+            u[i] -= ws.d_cell[i] * ws.grad_pcorr[i][0];
+            v[i] -= ws.d_cell[i] * ws.grad_pcorr[i][1];
+            p[i] += config.pressure_under_relaxation * ws.p_corr[i];
+        }
+        if !has_outlet {
+            let total_area = mesh.total_area();
+            let mean: f64 = p
+                .iter()
+                .zip(mesh.cell_volumes().iter())
+                .map(|(pi, vol)| pi * vol)
+                .sum::<f64>()
+                / total_area;
+            for pi in p.iter_mut() {
+                *pi -= mean;
+            }
+        }
+    }
+
+    let backflow = crate::postprocess::backflow_diagnostics(mesh, &face_flux);
+    Ok(SteadyResult {
+        u,
+        v,
+        p,
+        face_flux,
+        iterations: iterations_done,
+        converged,
+        residual_history: history,
+        pressure_inner_iterations: pressure_inner_total,
+        momentum_inner_iterations: momentum_inner_total,
+        backflow,
+        non_orthogonal_correctors_used: effective_correctors,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Patch;
+
+    pub(crate) fn cavity_mesh(nx: usize, ny: usize) -> CoreResult<UnstructuredMesh> {
+        let wall = BoundaryCondition::Wall {
+            velocity: [0.0, 0.0],
+        };
+        UnstructuredMesh::quad_grid(
+            nx,
+            ny,
+            [
+                Patch::new("west", wall),
+                Patch::new("east", wall),
+                Patch::new("south", wall),
+                Patch::new(
+                    "lid",
+                    BoundaryCondition::Wall {
+                        velocity: [1.0, 0.0],
+                    },
+                ),
+            ],
+            |x, y| [x, y],
+        )
+    }
+
+    #[test]
+    fn cavity_re100_converges_and_centre_velocity_is_physical() -> CoreResult<()> {
+        let mesh = cavity_mesh(24, 24)?;
+        let config = SteadyConfig {
+            viscosity: 0.01,
+            max_iterations: 3000,
+            residual_tolerance: 1.0e-6,
+            ..SteadyConfig::default()
+        };
+        let result = solve_steady(&mesh, &config, &SolveControl::new())?;
+        assert!(result.converged, "residuals {:?}", result.final_residuals());
+        // u at the cavity centre should be negative (return flow), Ghia
+        // Re=100: u(0.5, 0.5) = -0.20581.
+        let mut best = (f64::INFINITY, 0.0);
+        for (i, c) in mesh.cell_centres().iter().enumerate() {
+            let d = (c[0] - 0.5).powi(2) + (c[1] - 0.5).powi(2);
+            if d < best.0 {
+                best = (d, result.u[i]);
+            }
+        }
+        assert!((best.1 + 0.20581).abs() < 0.03, "centre u {}", best.1);
+        Ok(())
+    }
+
+    #[test]
+    fn poiseuille_wall_force_downstream_positive() -> CoreResult<()> {
+        let patches = [
+            Patch::new(
+                "inlet",
+                BoundaryCondition::Inlet {
+                    velocity: [1.0, 0.0],
+                },
+            ),
+            Patch::new(
+                "outlet",
+                BoundaryCondition::PressureOutlet { pressure: 0.0 },
+            ),
+            Patch::new(
+                "bottom",
+                BoundaryCondition::Wall {
+                    velocity: [0.0, 0.0],
+                },
+            ),
+            Patch::new(
+                "top",
+                BoundaryCondition::Wall {
+                    velocity: [0.0, 0.0],
+                },
+            ),
+        ];
+        let mesh = UnstructuredMesh::quad_grid(40, 10, patches, |x, y| [4.0 * x, y])?;
+        let config = SteadyConfig {
+            viscosity: 0.01,
+            max_iterations: 3000,
+            inlet_profile: Some(std::sync::Arc::new(|pt: [f64; 2]| {
+                [6.0 * pt[1] * (1.0 - pt[1]), 0.0]
+            })),
+            initial_velocity: [1.0, 0.0],
+            ..SteadyConfig::default()
+        };
+        let result = solve_steady(&mesh, &config, &SolveControl::new())?;
+        assert!(result.converged, "{:?}", result.final_residuals());
+        let bottom =
+            crate::postprocess::wall_force(&mesh, "bottom", &result.u, &result.v, &result.p, 0.01)?;
+        let top =
+            crate::postprocess::wall_force(&mesh, "top", &result.u, &result.v, &result.p, 0.01)?;
+        // Fluid drags both walls downstream: Fx > 0, total near analytic
+        // 2 * tau_w * L = 2 * 6 mu U_mean/H * L = 0.48.
+        assert!(bottom.force[0] > 0.0 && top.force[0] > 0.0);
+        let total = bottom.force[0] + top.force[0];
+        assert!((total - 0.48).abs() < 0.02, "Fx total {total}");
+        assert_eq!(result.backflow.backflow_faces, 0);
+        let mb = crate::postprocess::mass_balance(&mesh, &result.face_flux);
+        assert!(mb.relative_imbalance < 1.0e-6, "{mb:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_is_honoured() -> CoreResult<()> {
+        let mesh = cavity_mesh(8, 8)?;
+        let control = SolveControl::new();
+        control.cancel();
+        let config = SteadyConfig::default();
+        assert!(matches!(
+            solve_steady(&mesh, &config, &control),
+            Err(CoreError::Cancelled)
+        ));
+        Ok(())
+    }
+}
