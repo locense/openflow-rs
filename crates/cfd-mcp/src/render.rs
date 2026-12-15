@@ -1,13 +1,25 @@
-//! Headless rendering via matplotlib (Phase 3/4).
+//! Headless rendering via matplotlib (Python subprocess, same environment
+//! as Gmsh; no `plotters`).
 //!
-//! All charts and GIFs come from the same Python environment as Gmsh (no
-//! `plotters`). Conventions fixed here: pressure uses 1%-99% percentile
-//! clipping by default; vorticity uses a symmetric `RdBu_r` scale with the
-//! clipping stated in the caption; optional `xlim`/`ylim` zoom is supported.
+//! Conventions: pressure uses 1%-99% percentile clipping by default;
+//! vorticity uses a symmetric `RdBu_r` scale with the clipping stated in
+//! the caption; optional `xlim`/`ylim` zoom is supported. Field data is
+//! exported from Rust as JSON (cell-centred values + triangulated cells)
+//! and plotted with `tripcolor` / `streamplot` in the subprocess.
+//! `force_history` and `animation` need transient data and return a
+//! structured Phase 4 error for steady cases.
 
+use std::path::{Path, PathBuf};
+
+use cfd_core::gradient::{pressure_boundary_values, velocity_boundary_values, LsqGradient};
+use cfd_core::mesh::UnstructuredMesh;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
+use crate::config::{McpConfig, PYTHON_SUBPROCESS_TIMEOUT_SECONDS};
+use crate::runner::run_python_script;
+use crate::state::CaseRecord;
 use crate::{McpError, McpResult};
 
 /// Kinds of renderable output.
@@ -18,7 +30,7 @@ pub enum RenderKind {
     Velocity,
     /// Pressure field (1%-99% percentile clipping).
     Pressure,
-    /// Streamlines.
+    /// Streamlines over velocity magnitude.
     Streamlines,
     /// Residual history.
     Residuals,
@@ -26,10 +38,41 @@ pub enum RenderKind {
     Centerline,
     /// Vorticity (symmetric RdBu_r clipping).
     Vorticity,
-    /// Wall-force time history (transient).
+    /// Wall-force time history (transient, Phase 4).
     ForceHistory,
     /// Animated GIF (transient, Phase 4).
     Animation,
+}
+
+impl RenderKind {
+    /// Parse a render kind name as used by the `render_case_result` tool.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "velocity" => Some(Self::Velocity),
+            "pressure" => Some(Self::Pressure),
+            "streamlines" => Some(Self::Streamlines),
+            "residuals" => Some(Self::Residuals),
+            "centerline" => Some(Self::Centerline),
+            "vorticity" => Some(Self::Vorticity),
+            "force_history" => Some(Self::ForceHistory),
+            "animation" => Some(Self::Animation),
+            _ => None,
+        }
+    }
+
+    /// Snake-case kind name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Velocity => "velocity",
+            Self::Pressure => "pressure",
+            Self::Streamlines => "streamlines",
+            Self::Residuals => "residuals",
+            Self::Centerline => "centerline",
+            Self::Vorticity => "vorticity",
+            Self::ForceHistory => "force_history",
+            Self::Animation => "animation",
+        }
+    }
 }
 
 /// Colour-scale clipping options for a render.
@@ -67,6 +110,429 @@ impl ClipOptions {
     }
 }
 
+/// Parameters of the `render_case_result` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RenderCaseParams {
+    /// Case id with a completed result.
+    pub case_id: String,
+    /// velocity / pressure / streamlines / residuals / centerline /
+    /// vorticity / force_history / animation.
+    pub kind: String,
+    /// Explicit output PNG path (default `<case work_dir>/render_<kind>.png`).
+    #[serde(default)]
+    pub output_path: Option<String>,
+    /// Optional x-axis limits `[min, max]` for local zoom.
+    #[serde(default)]
+    pub xlim: Option<[f64; 2]>,
+    /// Optional y-axis limits `[min, max]` for local zoom.
+    #[serde(default)]
+    pub ylim: Option<[f64; 2]>,
+    /// Lower clip percentile (default 1).
+    #[serde(default)]
+    pub clip_lower_percentile: Option<f64>,
+    /// Upper clip percentile (default 99).
+    #[serde(default)]
+    pub clip_upper_percentile: Option<f64>,
+    /// Centreline fixed coordinate (centerline kind; default domain mid).
+    #[serde(default)]
+    pub centerline_position: Option<f64>,
+}
+
+/// Cell-centred gradients of (u, v, p).
+type FieldGradients = (Vec<[f64; 2]>, Vec<[f64; 2]>, Vec<[f64; 2]>);
+
+/// Cell-centred field gradients (extended-stencil LSQ) for u, v, p.
+fn field_gradients(
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+) -> McpResult<FieldGradients> {
+    let lsq = LsqGradient::new(mesh)?;
+    let n = mesh.n_cells();
+    let mut boundary = vec![0.0; mesh.n_faces()];
+    let mut grad_u = vec![[0.0; 2]; n];
+    let mut grad_v = vec![[0.0; 2]; n];
+    let mut grad_p = vec![[0.0; 2]; n];
+    velocity_boundary_values(mesh, 0, u, &mut boundary);
+    lsq.compute(u, &boundary, &mut grad_u);
+    velocity_boundary_values(mesh, 1, v, &mut boundary);
+    lsq.compute(v, &boundary, &mut grad_v);
+    pressure_boundary_values(mesh, p, &mut boundary);
+    lsq.compute(p, &boundary, &mut grad_p);
+    Ok((grad_u, grad_v, grad_p))
+}
+
+/// Sample `u`, `v`, `p` at points by nearest-cell LSQ reconstruction
+/// (`phi(x) = phi_P + grad_P . (x - x_P)`).
+pub fn sample_field(
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    points: &[[f64; 2]],
+) -> McpResult<Vec<Value>> {
+    let (grad_u, grad_v, grad_p) = field_gradients(mesh, u, v, p)?;
+    let centres = mesh.cell_centres();
+    let mut samples = Vec::with_capacity(points.len());
+    for point in points {
+        let mut best = 0_usize;
+        let mut best_dist2 = f64::INFINITY;
+        for (i, centre) in centres.iter().enumerate() {
+            let dx = point[0] - centre[0];
+            let dy = point[1] - centre[1];
+            let dist2 = dx * dx + dy * dy;
+            if dist2 < best_dist2 {
+                best_dist2 = dist2;
+                best = i;
+            }
+        }
+        let dx = point[0] - centres[best][0];
+        let dy = point[1] - centres[best][1];
+        let su = u[best] + grad_u[best][0] * dx + grad_u[best][1] * dy;
+        let sv = v[best] + grad_v[best][0] * dx + grad_v[best][1] * dy;
+        let sp = p[best] + grad_p[best][0] * dx + grad_p[best][1] * dy;
+        samples.push(json!({
+            "x": point[0],
+            "y": point[1],
+            "u": su,
+            "v": sv,
+            "p": sp,
+            "velocity_magnitude": (su * su + sv * sv).sqrt(),
+            "nearest_cell": best,
+            "nearest_cell_distance": best_dist2.sqrt(),
+        }));
+    }
+    Ok(samples)
+}
+
+/// Cell vorticity `omega_z = dv/dx - du/dy` from LSQ gradients.
+pub fn cell_vorticity(
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+) -> McpResult<Vec<f64>> {
+    let (grad_u, grad_v, _) = field_gradients(mesh, u, v, p)?;
+    Ok((0..mesh.n_cells())
+        .map(|i| grad_v[i][0] - grad_u[i][1])
+        .collect())
+}
+
+fn validate_limits(name: &str, limits: Option<[f64; 2]>) -> McpResult<()> {
+    match limits {
+        Some([lo, hi]) if !(lo.is_finite() && hi.is_finite() && hi > lo) => Err(
+            McpError::InvalidConfig(format!("{name} must satisfy min < max, got [{lo}, {hi}]")),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Render a completed case to PNG via matplotlib (blocking).
+pub fn render_case_blocking(
+    config: &McpConfig,
+    record: &CaseRecord,
+    params: &RenderCaseParams,
+) -> McpResult<Value> {
+    let kind = RenderKind::from_name(&params.kind).ok_or_else(|| {
+        McpError::InvalidConfig(format!(
+            "unknown render kind `{}` (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation)",
+            params.kind
+        ))
+    })?;
+    if matches!(kind, RenderKind::ForceHistory | RenderKind::Animation) {
+        return Err(McpError::NotImplemented {
+            feature: match kind {
+                RenderKind::ForceHistory => "force_history render (transient data)",
+                _ => "animation GIF render (transient data)",
+            },
+            phase: "Phase 4",
+        });
+    }
+    validate_limits("xlim", params.xlim)?;
+    validate_limits("ylim", params.ylim)?;
+    let clip = ClipOptions {
+        lower_percentile: params.clip_lower_percentile.unwrap_or(1.0),
+        upper_percentile: params.clip_upper_percentile.unwrap_or(99.0),
+    };
+    clip.validate()?;
+
+    let data = record.completed_result()?;
+    let mesh = &data.import.mesh;
+    let result = &data.result;
+
+    let output_path: PathBuf = match &params.output_path {
+        Some(path) => PathBuf::from(path),
+        None => record.work_dir.join(format!("render_{}.png", kind.name())),
+    };
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| McpError::Fs {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+
+    // Triangulate cells (quads split on the 0-2 diagonal) for tripcolor.
+    let mut triangles: Vec<[usize; 3]> = Vec::new();
+    let mut triangle_cell: Vec<usize> = Vec::new();
+    for (i, cell) in mesh.cells().iter().enumerate() {
+        match cell.len() {
+            3 => {
+                triangles.push([cell[0], cell[1], cell[2]]);
+                triangle_cell.push(i);
+            }
+            4 => {
+                triangles.push([cell[0], cell[1], cell[2]]);
+                triangle_cell.push(i);
+                triangles.push([cell[0], cell[2], cell[3]]);
+                triangle_cell.push(i);
+            }
+            other => {
+                return Err(McpError::InvalidConfig(format!(
+                    "cell with {other} nodes cannot be rendered (Tri3/Quad4 only)"
+                )));
+            }
+        }
+    }
+
+    let mut bounds_min = [f64::INFINITY; 2];
+    let mut bounds_max = [f64::NEG_INFINITY; 2];
+    for node in mesh.nodes() {
+        for axis in 0..2 {
+            bounds_min[axis] = bounds_min[axis].min(node[axis]);
+            bounds_max[axis] = bounds_max[axis].max(node[axis]);
+        }
+    }
+
+    let mut payload = json!({
+        "kind": kind.name(),
+        "title": format!("{} — {}", record.definition.name, kind.name()),
+        "output_path": output_path.display().to_string(),
+        "xlim": params.xlim,
+        "ylim": params.ylim,
+        "clip_lower_percentile": clip.lower_percentile,
+        "clip_upper_percentile": clip.upper_percentile,
+        "bounds": {"min": bounds_min, "max": bounds_max},
+    });
+    match kind {
+        RenderKind::Residuals => {
+            payload["residuals"] = json!(result
+                .residual_history
+                .iter()
+                .map(|r| json!({
+                    "iteration": r.iteration,
+                    "continuity": r.continuity,
+                    "momentum_u": r.momentum_u,
+                    "momentum_v": r.momentum_v,
+                    "overall": r.overall,
+                }))
+                .collect::<Vec<_>>());
+        }
+        RenderKind::Centerline => {
+            let y = params
+                .centerline_position
+                .unwrap_or(0.5 * (bounds_min[1] + bounds_max[1]));
+            let (x_lo, x_hi) = match params.xlim {
+                Some([lo, hi]) => (lo, hi),
+                None => (bounds_min[0], bounds_max[0]),
+            };
+            let n = 200_usize;
+            let points: Vec<[f64; 2]> = (0..n)
+                .map(|i| [x_lo + (x_hi - x_lo) * i as f64 / (n - 1) as f64, y])
+                .collect();
+            payload["centerline"] = json!({
+                "position": y,
+                "samples": sample_field(mesh, &result.u, &result.v, &result.p, &points)?,
+            });
+        }
+        _ => {
+            payload["nodes"] = json!(mesh.nodes());
+            payload["triangles"] = json!(triangles);
+            payload["triangle_cell"] = json!(triangle_cell);
+            payload["cell_centres"] = json!(mesh.cell_centres());
+            payload["u"] = json!(result.u);
+            payload["v"] = json!(result.v);
+            payload["p"] = json!(result.p);
+            if kind == RenderKind::Vorticity {
+                payload["vorticity"] =
+                    json!(cell_vorticity(mesh, &result.u, &result.v, &result.p)?);
+            }
+        }
+    }
+
+    let data_path = record
+        .work_dir
+        .join(format!("render_data_{}.json", kind.name()));
+    let payload_text = serde_json::to_string(&payload)
+        .map_err(|e| McpError::InvalidConfig(format!("serialise render data: {e}")))?;
+    std::fs::write(&data_path, payload_text).map_err(|source| McpError::Fs {
+        path: data_path.clone(),
+        source,
+    })?;
+
+    let stats = run_python_script(
+        &config.python,
+        "python matplotlib",
+        RENDER_SCRIPT,
+        &[data_path.display().to_string()],
+        PYTHON_SUBPROCESS_TIMEOUT_SECONDS,
+    )?;
+    let metadata = std::fs::metadata(&output_path).map_err(|source| McpError::Fs {
+        path: output_path.clone(),
+        source,
+    })?;
+    if metadata.len() == 0 {
+        return Err(McpError::ExternalToolFailed {
+            tool: "python matplotlib",
+            detail: format!("rendered image {} is empty", output_path.display()),
+        });
+    }
+    Ok(json!({
+        "case_id": record.id,
+        "kind": kind.name(),
+        "output_path": output_path.display().to_string(),
+        "file_bytes": metadata.len(),
+        "width_px": stats.get("width_px"),
+        "height_px": stats.get("height_px"),
+        "clip": stats.get("clip"),
+        "xlim": params.xlim,
+        "ylim": params.ylim,
+    }))
+}
+
+/// Default render output path helper (for tests/docs).
+pub fn default_render_path(work_dir: &Path, kind: RenderKind) -> PathBuf {
+    work_dir.join(format!("render_{}.png", kind.name()))
+}
+
+/// Embedded matplotlib script. Contract: argv[1] = render-data JSON path;
+/// one JSON object on stdout; structured error JSON on stderr.
+const RENDER_SCRIPT: &str = r#"
+import json
+import sys
+
+
+def fail(code, detail):
+    print(json.dumps({"error": code, "detail": str(detail)[:300]}), file=sys.stderr)
+    raise SystemExit(2)
+
+
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.tri as mtri
+    import numpy as np
+except Exception as err:
+    fail("matplotlib_import_failed", err)
+
+
+def main():
+    with open(sys.argv[1]) as handle:
+        data = json.load(handle)
+    kind = data["kind"]
+    fig, ax = plt.subplots(figsize=(10, 6), dpi=150)
+    clip_info = None
+    if kind == "residuals":
+        history = data["residuals"]
+        iterations = [r["iteration"] for r in history]
+        for key in ("continuity", "momentum_u", "momentum_v", "overall"):
+            ax.semilogy(iterations, [max(r[key], 1e-16) for r in history], label=key)
+        ax.set_xlabel("outer iteration")
+        ax.set_ylabel("normalised residual")
+        ax.grid(True, which="both", alpha=0.3)
+        ax.legend()
+    elif kind == "centerline":
+        samples = data["centerline"]["samples"]
+        ax.plot([s["x"] for s in samples], [s["u"] for s in samples], label="u")
+        ax.plot([s["x"] for s in samples], [s["v"] for s in samples], label="v")
+        ax.axhline(0.0, color="k", linewidth=0.8)
+        ax.set_xlabel("x")
+        ax.set_ylabel("velocity")
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+        ax.set_title("%s (y = %g)" % (data["title"], data["centerline"]["position"]))
+    else:
+        nodes = np.array(data["nodes"], dtype=float)
+        triangles = np.array(data["triangles"], dtype=int)
+        tri_cell = np.array(data["triangle_cell"], dtype=int)
+        centres = np.array(data["cell_centres"], dtype=float)
+        u = np.array(data["u"], dtype=float)
+        v = np.array(data["v"], dtype=float)
+        p = np.array(data["p"], dtype=float)
+        triang = mtri.Triangulation(nodes[:, 0], nodes[:, 1], triangles)
+        lo_pct = float(data["clip_lower_percentile"])
+        hi_pct = float(data["clip_upper_percentile"])
+        if kind == "pressure":
+            values = p
+            vmin, vmax = np.percentile(values, [lo_pct, hi_pct])
+            cmap = "viridis"
+            label = "pressure (clipped %.0f%%-%.0f%% percentile)" % (lo_pct, hi_pct)
+            clip_info = {"vmin": float(vmin), "vmax": float(vmax),
+                         "lower_percentile": lo_pct, "upper_percentile": hi_pct}
+        elif kind == "vorticity":
+            values = np.array(data["vorticity"], dtype=float)
+            bound = float(np.percentile(np.abs(values), hi_pct))
+            vmin, vmax = -bound, bound
+            cmap = "RdBu_r"
+            label = "vorticity omega_z (symmetric clip +/-%g, %.0f%% percentile)" % (bound, hi_pct)
+            clip_info = {"vmin": vmin, "vmax": vmax, "symmetric": True,
+                         "upper_percentile": hi_pct}
+        else:
+            values = np.hypot(u, v)
+            vmin, vmax = float(values.min()), float(np.percentile(values, hi_pct))
+            cmap = "viridis"
+            label = "velocity magnitude"
+            clip_info = {"vmin": vmin, "vmax": vmax, "upper_percentile": hi_pct}
+        face_values = values[tri_cell]
+        mesh_plot = ax.tripcolor(
+            triang, facecolors=face_values, cmap=cmap, vmin=vmin, vmax=vmax,
+            shading="flat",
+        )
+        fig.colorbar(mesh_plot, ax=ax, label=label)
+        if kind == "streamlines":
+            # Interpolate cell-centred velocity onto a regular grid.
+            bounds = data["bounds"]
+            x_lo, x_hi = (data["xlim"] or [bounds["min"][0], bounds["max"][0]])
+            y_lo, y_hi = (data["ylim"] or [bounds["min"][1], bounds["max"][1]])
+            grid_x = np.linspace(x_lo, x_hi, 160)
+            grid_y = np.linspace(y_lo, y_hi, 100)
+            centre_tri = mtri.Triangulation(centres[:, 0], centres[:, 1])
+            interp_u = mtri.LinearTriInterpolator(centre_tri, u)
+            interp_v = mtri.LinearTriInterpolator(centre_tri, v)
+            mesh_x, mesh_y = np.meshgrid(grid_x, grid_y)
+            grid_u = np.ma.filled(interp_u(mesh_x, mesh_y), 0.0)
+            grid_v = np.ma.filled(interp_v(mesh_x, mesh_y), 0.0)
+            ax.streamplot(grid_x, grid_y, grid_u, grid_v,
+                          color="white", linewidth=0.6, density=1.2)
+        ax.set_xlabel("x")
+        ax.set_ylabel("y")
+        ax.set_aspect("equal", adjustable="box")
+    if kind not in ("residuals", "centerline"):
+        ax.set_title(data["title"])
+    elif kind == "residuals":
+        ax.set_title(data["title"])
+    if data.get("xlim"):
+        ax.set_xlim(data["xlim"])
+    if data.get("ylim"):
+        ax.set_ylim(data["ylim"])
+    fig.tight_layout()
+    fig.savefig(data["output_path"])
+    width, height = fig.canvas.get_width_height()
+    print(json.dumps({"width_px": int(width), "height_px": int(height),
+                      "clip": clip_info}))
+
+
+try:
+    main()
+except SystemExit:
+    raise
+except Exception as err:
+    fail("render_failed", err)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +552,57 @@ mod tests {
             upper_percentile: 1.0,
         };
         assert!(clip.validate().is_err());
+    }
+
+    #[test]
+    fn render_kind_names_round_trip() {
+        assert_eq!(
+            RenderKind::from_name("vorticity"),
+            Some(RenderKind::Vorticity)
+        );
+        assert_eq!(RenderKind::from_name("bogus"), None);
+        assert_eq!(RenderKind::ForceHistory.name(), "force_history");
+    }
+
+    #[test]
+    fn sample_field_reconstructs_linear_field() -> McpResult<()> {
+        use cfd_core::mesh::{BoundaryCondition, Patch};
+        let wall = BoundaryCondition::Wall {
+            velocity: [0.0, 0.0],
+        };
+        let mesh = UnstructuredMesh::quad_grid(
+            16,
+            16,
+            [
+                Patch::new("west", wall),
+                Patch::new("east", wall),
+                Patch::new("south", wall),
+                Patch::new("north", wall),
+            ],
+            |x, y| [x, y],
+        )?;
+        // u = 1 + 2x + 3y, v = -x + y, p = 5 - x (exact for LSQ).
+        let u: Vec<f64> = mesh
+            .cell_centres()
+            .iter()
+            .map(|c| 1.0 + 2.0 * c[0] + 3.0 * c[1])
+            .collect();
+        let v: Vec<f64> = mesh.cell_centres().iter().map(|c| -c[0] + c[1]).collect();
+        let p: Vec<f64> = mesh.cell_centres().iter().map(|c| 5.0 - c[0]).collect();
+        let samples = sample_field(&mesh, &u, &v, &p, &[[0.4, 0.6]])?;
+        let sample = &samples[0];
+        assert!(
+            (sample["u"].as_f64().unwrap_or(0.0) - 3.6).abs() < 1e-9,
+            "{sample}"
+        );
+        assert!(
+            (sample["v"].as_f64().unwrap_or(0.0) - 0.2).abs() < 1e-9,
+            "{sample}"
+        );
+        let vorticity = cell_vorticity(&mesh, &u, &v, &p)?;
+        // dv/dx - du/dy = -1 - 3 = -4 in the interior.
+        let centre = vorticity[8 * 16 + 8];
+        assert!((centre + 4.0).abs() < 1e-9, "vorticity {centre}");
+        Ok(())
     }
 }

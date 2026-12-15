@@ -153,6 +153,95 @@ pub fn write_vtu(
     })
 }
 
+/// Render a steady field as legacy VTK (ASCII `UNSTRUCTURED_GRID`) text.
+///
+/// Cell data: scalars `u`, `v`, `p` and vector `velocity` (z = 0).
+/// VTK cell types: 5 (triangle), 9 (quad).
+pub fn render_vtk_legacy(
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+) -> IoResult<String> {
+    let n_cells = mesh.n_cells();
+    check_len("u", u, n_cells)?;
+    check_len("v", v, n_cells)?;
+    check_len("p", p, n_cells)?;
+    for (name, values) in [("u", u), ("v", v), ("p", p)] {
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(IoError::FieldMismatch(format!(
+                "field `{name}` contains non-finite values"
+            )));
+        }
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# vtk DataFile Version 3.0\nopenflow-rs steady field\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS {} double",
+        mesh.n_nodes()
+    );
+    for node in mesh.nodes() {
+        let _ = writeln!(out, "{:.17e} {:.17e} 0", node[0], node[1]);
+    }
+    let connectivity_len: usize = mesh.cells().iter().map(|cell| cell.len() + 1).sum();
+    let _ = writeln!(out, "CELLS {n_cells} {connectivity_len}");
+    for cell in mesh.cells() {
+        let _ = write!(out, "{}", cell.len());
+        for node in cell {
+            let _ = write!(out, " {node}");
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(out, "CELL_TYPES {n_cells}");
+    for cell in mesh.cells() {
+        let vtk_type = match cell.len() {
+            3 => 5,
+            4 => 9,
+            other => {
+                return Err(IoError::FieldMismatch(format!(
+                    "cell with {other} nodes has no VTK type mapping (Tri3/Quad4 only)"
+                )))
+            }
+        };
+        let _ = writeln!(out, "{vtk_type}");
+    }
+    let _ = writeln!(out, "CELL_DATA {n_cells}");
+    for (name, values) in [("u", u), ("v", v), ("p", p)] {
+        let _ = writeln!(out, "SCALARS {name} double 1\nLOOKUP_TABLE default");
+        for value in values {
+            let _ = writeln!(out, "{value:.17e}");
+        }
+    }
+    out.push_str("VECTORS velocity double\n");
+    for i in 0..n_cells {
+        let _ = writeln!(out, "{:.17e} {:.17e} 0", u[i], v[i]);
+    }
+    Ok(out)
+}
+
+/// Write a steady field to a legacy `.vtk` file.
+pub fn write_vtk_legacy(
+    path: &Path,
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+) -> IoResult<()> {
+    let text = render_vtk_legacy(mesh, u, v, p)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| IoError::Fs {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    std::fs::write(path, text).map_err(|source| IoError::Fs {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// Write a ParaView `.pvd` time-series collection. Not implemented until
 /// Phase 4 (transient PIMPLE snapshots).
 pub fn write_pvd(_path: &Path) -> IoResult<()> {

@@ -20,4 +20,6 @@ pub use error::{IoError, IoResult};
 pub use mesh::{
     boundary_condition_for, parse_gmsh_msh_str, read_gmsh_msh, CellZone, GmshImport, MeshFormat,
 };
-pub use vtk::{render_vtu, snapshot_file_name, write_pvd, write_vtu};
+pub use vtk::{
+    render_vtk_legacy, render_vtu, snapshot_file_name, write_pvd, write_vtk_legacy, write_vtu,
+};

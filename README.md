@@ -11,7 +11,7 @@ SolidCraft 式 AI 闭环 MCP 控制架构**。目标收官版本 v0.7.0（含稳
 | `crates/cfd-core` | 纯数值计算内核，**严格零 I/O**（不读写文件、不调子进程、不打印日志），仅通过回调/令牌与外部交互 |
 | `crates/cfd-io` | 网格与场文件 I/O：Gmsh `.msh` 4.1 解析（含多区域 2D Physical Surface）、VTK/VTU 写出、ParaView `.pvd` 时间序列导出；`case.toml`/JSON 解析 |
 | `crates/cfd-cli` | 命令行入口，与 MCP 共用同一 `CaseDefinition` 声明式配置及完全一致的默认参数 |
-| `crates/cfd-mcp` | stdio MCP 服务端（rmcp + tokio + schemars，Phase 3 接入协议层），按 `config/state/runner/tools/mesh_gen/render` 拆分 |
+| `crates/cfd-mcp` | stdio MCP 服务端（rmcp + tokio + schemars，独立 binary `cfd-mcp`），按 `config/state/runner/tools/mesh_gen/render/lib` 拆分 |
 
 工程红线（Phase 0 起生效）：全程 `f64`；`thiserror` 结构化错误；生产与库代码
 零 `unwrap()`/`expect()`/`panic!()`（workspace clippy lints 强制）；热循环零堆分配
@@ -35,7 +35,23 @@ cargo run --release -p cfd-cli -- inspect-mesh validation/phase2/cylinder_half.m
 cargo run --release -p cfd-cli -- solve validation/phase2/cylinder_re40.toml \
     --output /tmp/cylinder_re40.vtu --summary /tmp/cylinder_re40.json
 .venv/bin/python scripts/validate_phase2.py   # Phase 2 量化验收（约 7 分钟）
+cargo build --release -p cfd-mcp              # MCP 服务端 binary
+./target/release/cfd-mcp                      # stdio MCP（stdout 只输出 JSON-RPC）
+.venv/bin/python scripts/validate_phase3.py   # Phase 3 MCP E2E 验收
 ```
+
+MCP 服务端配置（环境变量）：`OPENFLOW_CASES_DIR`（算例根目录，默认
+`./cases`，每算例独立子目录落盘 `case.toml`/`summary.json`/`result.vtu`）、
+`OPENFLOW_PYTHON`（Gmsh/matplotlib 解释器，默认本地 `.venv/bin/python`
+→ `python3`）。在 MCP 客户端中将命令指向 `target/release/cfd-mcp`
+（工作目录设为仓库根）即可。工具清单（13 个）：`generate_mesh`
+（channel/backward_step/cylinder/impeller/custom_geo）、`inspect_mesh`、
+`create_or_update_case`、`start_simulation`（异步 + `timeout_seconds` +
+取消 + `notifications/progress`）、`get_case_status`、`cancel_simulation`、
+`list_cases`、`query_wall_forces`、`query_wall_torque`、`sample_line`、
+`get_centerline_profile`、`export_case_result`（VTU/VTK；PVD 为 Phase 4）、
+`render_case_result`（velocity/pressure/streamlines/residuals/centerline/
+vorticity，支持 `xlim`/`ylim`；force_history/animation 为 Phase 4）。
 
 Python 环境（Gmsh + Matplotlib）：
 
@@ -122,5 +138,56 @@ python3 -m venv .venv
 口径说明：`Lw` 自圆柱后缘（`x=D/2`）量至中心线 `u=0` 交点；半域
 `Fx` 加倍得全圆柱阻力，半域 `Fy` 与镜像相消故 `Cl=0`。圆柱算例
 case 级动量松弛 0.8（共享默认 0.7，粗网格核查 Cd 不变、迭代近半）。
-未实现功能（MCP 协议层、瞬态 PIMPLE、MRF、`.pvd`）一律返回结构化
-`NotImplemented` 错误，不做假配置；自 Phase 3 起推进 MCP 闭环。
+未实现功能（瞬态 PIMPLE、MRF、`.pvd`）一律返回结构化
+`NotImplemented` 错误，不做假配置。
+
+**Phase 3 已验收（`v0.5.0`，2026-12-15）**：SolidCraft 式 MCP 闭环落地：
+
+- `cfd-mcp` 为真实 rmcp（3.14）+ tokio + schemars stdio 服务端（独立
+  binary `cfd-mcp`，启动方式见快速开始）；stdout 严格只输出 JSON-RPC 帧，
+  诊断全走 stderr（E2E 逐行断言）。模块保持
+  `config/state/runner/tools/mesh_gen/render/lib` 拆分。
+- 多算例 `CaseManager` 一步到位：唯一 `case-0001…`/`mesh-0001…` id、
+  独立工作目录（`$OPENFLOW_CASES_DIR` 或 `./cases/<id>/`，落盘
+  `case.toml`/`summary.json`/`result.vtu`）、
+  Created/Running/Completed/Failed/Cancelled 状态机；后台
+  `spawn_blocking` 求解，`SolveControl` 取消令牌 + 进度回调，支持
+  `timeout_seconds`（超时取消并等待求解线程退出）、随时取消、只读查询
+  不阻塞；带 `progressToken` 时推送 `notifications/progress`。
+- 13 个工具真实实现（稳态范围）：网格模板 channel/backward_step/
+  cylinder/impeller（叶轮为真实几何网格：hub 眼入口、外缘出口、径向
+  叶片，MRF 求解属 Phase 5）+ custom_geo；后处理
+  wall forces/torque（含 `-mu*omega` 修正）、sample_line、
+  centerline（最近单元 LSQ 重构采样）；导出 VTU/legacy VTK（PVD 为
+  Phase 4 结构化报错）；matplotlib 无头出图 velocity/pressure（1%–99%
+  分位数截断）/streamlines/residuals/centerline/vorticity（对称
+  `RdBu_r` 截断并在色标注明），支持 `xlim`/`ylim` 局部放大；
+  force_history/animation 为 Phase 4 结构化报错。瞬态/MRF 算例定义可
+  接收，求解返回标注 Phase 4/5 的结构化 `not_implemented` 错误。
+- Python 子进程规范：Gmsh 划网格与 matplotlib 出图统一子进程，
+  解释器 `OPENFLOW_PYTHON` → 本地 `.venv/bin/python` → `python3`，
+  180 s 超时 + 进程终止；缺 gmsh/libGLU 返回含修复提示的结构化错误，
+  不吐原始堆栈。
+
+量化验收（`scripts/validate_phase3.py` 真实 stdio JSON-RPC E2E 可复现，
+明细见 [`validation/phase3.json`](validation/phase3.json)，图
+`figures/phase3_cylinder_velocity.png`、
+`figures/phase3_cylinder_vorticity.png`；E2E 全程约 26 s，不含 release
+构建）：
+
+| 步骤 | 实测结果 |
+|---|---|
+| initialize / tools/list | 协议 2025-06-18；13 工具齐备且 inputSchema 均为 object schema；stdout 每行合法 JSON-RPC |
+| generate_mesh(cylinder) → inspect_mesh | 7,586 Tri3（较 Phase 2 的 22,349 粗化以控制 E2E 时长，surface/near/wake = 0.03/0.07/0.14）；patch/cell_zones/非正交角/长宽比齐备 |
+| 异步求解 Re=20 | `start_simulation` 1.3 ms 返回 running；571 步、11.0 s 收敛至残差 9.98e-7，出口回流面 0，质量相对不平衡 3.1e-10；收到 29 条 `notifications/progress`（token 一致、单调）；运行期状态轮询最大耗时 1.2 ms（不阻塞） |
+| query_wall_forces | `Cd=2.0837`（半域 `symmetry_multiplier=2`），落在 Phase 2 门禁 [2.00, 2.15] 内，与细网格 2.0959 相差 0.0123；`Fx>0` |
+| torque / sample_line / centerline | 扭矩有限（半域加倍 -0.270）；中心线回流区 `u_min=-0.159`，x=8 处尾迹恢复 u=0.493 |
+| export / render | VTU 1,247,082 B、VTK 1,219,851 B；velocity/pressure/streamlines/vorticity/residuals/centerline 六种 PNG 均非空（1500×900，66–287 KB）；PVD 与 animation 返回 Phase 4 结构化错误 |
+| 其它模板 / custom_geo | channel 400 Quad4、backward_step 1,260、impeller 2,740（inlet/outlet/blades patch 齐备）、custom_geo 486 单元均生成并可 inspect |
+| 取消 / 超时 / 瞬态 | 运行中取消 → `cancelled` 且进程不挂死；`timeout_seconds=1` → `failed` + timeout 错误；瞬态算例 → Phase 4 结构化错误 |
+| gmsh 缺失 | `OPENFLOW_PYTHON=/usr/bin/python3`（无 gmsh）→ 结构化错误含 pip 安装与 `libglu1-mesa` 修复提示，无原始堆栈 |
+
+工程门禁：`cargo fmt --check`、`cargo clippy --workspace --all-targets
+-- -D warnings`、`cargo test --workspace`（65 个测试）全绿。依赖说明：
+rmcp 3.14 要求 Rust ≥1.88、schemars 1.x，workspace `rust-version`
+相应提升至 1.88。

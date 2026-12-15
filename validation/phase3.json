@@ -1,0 +1,219 @@
+{
+  "phase": 3,
+  "steps": {
+    "tools": [
+      "cancel_simulation",
+      "create_or_update_case",
+      "export_case_result",
+      "generate_mesh",
+      "get_case_status",
+      "get_centerline_profile",
+      "inspect_mesh",
+      "list_cases",
+      "query_wall_forces",
+      "query_wall_torque",
+      "render_case_result",
+      "sample_line",
+      "start_simulation"
+    ],
+    "server_info": {
+      "name": "openflow-rs",
+      "version": "0.5.0"
+    },
+    "protocol_version": "2025-06-18",
+    "cylinder_mesh": {
+      "mesh_id": "mesh-0001",
+      "cells": 7586,
+      "nodes": 3939,
+      "file_bytes": 324742,
+      "max_non_orthogonality_deg": 44.79804801116979,
+      "max_aspect_ratio": 2.1545899830045947,
+      "patches": [
+        "symmetry_bottom",
+        "cylinder",
+        "outlet",
+        "symmetry_top",
+        "inlet"
+      ]
+    },
+    "solve": {
+      "case_id": "case-0001",
+      "iterations": 571,
+      "final_residual": 9.98293945588964e-07,
+      "elapsed_seconds": 11.012553769,
+      "progress_notifications": 29,
+      "status_polls": 22,
+      "max_status_query_seconds": 0.0012276172637939453,
+      "start_latency_seconds": 0.0012996196746826172,
+      "mass_relative_imbalance": 3.100962448821561e-10
+    },
+    "postprocess": {
+      "cd": 2.083665892999604,
+      "cd_phase2_fine": 2.09592418392881,
+      "cd_abs_diff": 0.012258290929206161,
+      "fx": 1.041832946499802,
+      "torque_z": -0.27033336492328797,
+      "sample_line_u_min": -0.15921376833691397,
+      "centerline_u_min": -0.15921376833691397,
+      "centerline_u_max": 0.8347084488219744
+    },
+    "export": {
+      "vtu": {
+        "path": "/tmp/openflow-phase3-cases-e4f9jcmr/case-0001/result.vtu",
+        "file_bytes": 1247082
+      },
+      "vtk": {
+        "path": "/tmp/openflow-phase3-cases-e4f9jcmr/case-0001/result.vtk",
+        "file_bytes": 1219851
+      }
+    },
+    "renders": {
+      "velocity": {
+        "path": "/tmp/openflow-phase3-cases-e4f9jcmr/case-0001/render_velocity.png",
+        "file_bytes": 133723,
+        "width_px": 1500,
+        "height_px": 900,
+        "clip": {
+          "upper_percentile": 99.0,
+          "vmax": 1.1672982346915084,
+          "vmin": 0.00036414751106711614
+        }
+      },
+      "pressure": {
+        "path": "/tmp/openflow-phase3-cases-e4f9jcmr/case-0001/render_pressure.png",
+        "file_bytes": 120178,
+        "width_px": 1500,
+        "height_px": 900,
+        "clip": {
+          "lower_percentile": 1.0,
+          "upper_percentile": 99.0,
+          "vmax": 0.45204783112402847,
+          "vmin": -0.4309588481678224
+        }
+      },
+      "streamlines": {
+        "path": "/tmp/openflow-phase3-cases-e4f9jcmr/case-0001/render_streamlines.png",
+        "file_bytes": 286528,
+        "width_px": 1500,
+        "height_px": 900,
+        "clip": {
+          "upper_percentile": 99.0,
+          "vmax": 1.1672982346915084,
+          "vmin": 0.00036414751106711614
+        }
+      },
+      "vorticity": {
+        "path": "/tmp/openflow-phase3-cases-e4f9jcmr/case-0001/render_vorticity.png",
+        "file_bytes": 107035,
+        "width_px": 1500,
+        "height_px": 900,
+        "clip": {
+          "symmetric": true,
+          "upper_percentile": 99.0,
+          "vmax": 5.529291834668419,
+          "vmin": -5.529291834668419
+        }
+      },
+      "residuals": {
+        "path": "/tmp/openflow-phase3-cases-e4f9jcmr/case-0001/render_residuals.png",
+        "file_bytes": 93372,
+        "width_px": 1500,
+        "height_px": 900,
+        "clip": null
+      },
+      "centerline": {
+        "path": "/tmp/openflow-phase3-cases-e4f9jcmr/case-0001/render_centerline.png",
+        "file_bytes": 65811,
+        "width_px": 1500,
+        "height_px": 900,
+        "clip": null
+      }
+    },
+    "templates": {
+      "channel": {
+        "cells": 400
+      },
+      "backward_step": {
+        "cells": 1260
+      },
+      "impeller": {
+        "cells": 2740,
+        "patches": [
+          "blades",
+          "outlet",
+          "inlet"
+        ]
+      },
+      "custom_geo": {
+        "cells": 486
+      }
+    },
+    "cancel": {
+      "case_id": "case-0002",
+      "state": "cancelled"
+    },
+    "timeout": {
+      "case_id": "case-0003",
+      "state": "failed",
+      "error": {
+        "error": "timeout",
+        "message": "simulation timed out after 1 s and was cancelled"
+      }
+    },
+    "transient": {
+      "case_id": "case-0004",
+      "error": {
+        "error": "not_implemented",
+        "feature": "transient PIMPLE solve",
+        "message": "transient PIMPLE solve is not implemented yet (scheduled for Phase 4)",
+        "phase": "Phase 4"
+      }
+    },
+    "stdout_frames": 92,
+    "stderr_sample": [
+      "openflow-mcp 0.5.0 starting (stdio): cases_dir=/tmp/openflow-phase3-cases-e4f9jcmr python=/home/hatch/workspace/openflow-rs/.venv/bin/python (ProjectVenv)"
+    ],
+    "gmsh_missing": {
+      "code": -32603,
+      "message": "python gmsh is unavailable: interpreter /usr/bin/python3 could not import gmsh (No module named 'gmsh'). Install the Python packages into the project venv (`.venv/bin/python -m pip install gmsh matplotlib`) or point OPENFLOW_PYTHON at an interpreter that has them; if the failure is a missing libGLU.so.1, the system package libglu1-mesa must be installed with administrator approval.",
+      "data": {
+        "error": "external_tool_missing",
+        "hint": "interpreter /usr/bin/python3 could not import gmsh (No module named 'gmsh'). Install the Python packages into the project venv (`.venv/bin/python -m pip install gmsh matplotlib`) or point OPENFLOW_PYTHON at an interpreter that has them; if the failure is a missing libGLU.so.1, the system package libglu1-mesa must be installed with administrator approval.",
+        "message": "python gmsh is unavailable: interpreter /usr/bin/python3 could not import gmsh (No module named 'gmsh'). Install the Python packages into the project venv (`.venv/bin/python -m pip install gmsh matplotlib`) or point OPENFLOW_PYTHON at an interpreter that has them; if the failure is a missing libGLU.so.1, the system package libglu1-mesa must be installed with administrator approval.",
+        "tool": "python gmsh"
+      }
+    }
+  },
+  "elapsed_seconds": 25.983601331710815,
+  "gates": [
+    {
+      "gate": "mcp_e2e_cylinder_cd",
+      "criterion": "Cd in [2.00, 2.15] via MCP chain (coarse 7.6k mesh)",
+      "passed": true,
+      "measured": {
+        "cd": 2.083665892999604,
+        "cells": 7586
+      }
+    },
+    {
+      "gate": "progress_notifications",
+      "criterion": ">= 5 notifications/progress with client token",
+      "passed": true,
+      "measured": {
+        "count": 29
+      }
+    },
+    {
+      "gate": "cancel_and_timeout",
+      "criterion": "cancel -> cancelled; timeout_seconds=1 -> failed/timeout",
+      "passed": true,
+      "measured": {
+        "cancel": {
+          "case_id": "case-0002",
+          "state": "cancelled"
+        },
+        "timeout_state": "failed"
+      }
+    }
+  ]
+}
