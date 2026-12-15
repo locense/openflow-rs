@@ -13,7 +13,9 @@
 //! Van Leer TVD cavity solver kept only as an internal regression
 //! reference. Phase 4 adds transient PIMPLE (BDF1/BDF2, Choi 1999
 //! time-consistent Rhie-Chow, force history / snapshot callbacks) on the
-//! same unstructured mesh path.
+//! same unstructured mesh path. Phase 5 adds
+//! multi-region cell zones and absolute-velocity MRF (relative convective
+//! flux, Coriolis source, non-circular rotating-wall swept flux).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -23,6 +25,7 @@ pub mod error;
 pub mod gradient;
 pub mod linalg;
 pub mod mesh;
+pub mod mrf;
 pub mod postprocess;
 pub mod simple;
 pub mod solve_control;
@@ -35,7 +38,8 @@ pub use case::{
 };
 pub use error::{CoreError, CoreResult};
 pub use linalg::PreconditionerKind;
-pub use mesh::{BoundaryCondition, Patch, UnstructuredMesh};
+pub use mesh::{BoundaryCondition, CellZone, Patch, UnstructuredMesh};
+pub use mrf::MrfConfig;
 pub use simple::{solve_steady, SteadyConfig, SteadyResult};
 pub use solve_control::{ProgressCallback, SolveControl, SolveProgress};
 pub use structured::{solve_structured_cavity, StructuredCavityConfig, StructuredCavityResult};

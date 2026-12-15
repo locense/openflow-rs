@@ -109,8 +109,7 @@ fn inlet_profile_for(definition: &CaseDefinition) -> McpResult<Option<InletProfi
                 ))
             } else {
                 Err(McpError::InvalidConfig(
-                    "distinct parabolic profiles on multiple inlets are not supported yet"
-                        .to_owned(),
+                    "distinct inlet profiles on multiple inlets are not supported yet".to_owned(),
                 ))
             }
         }
@@ -119,9 +118,9 @@ fn inlet_profile_for(definition: &CaseDefinition) -> McpResult<Option<InletProfi
 
 /// Solve one case from its definition + mesh file (blocking).
 ///
-/// Steady SIMPLE and transient PIMPLE (Phase 4) are solved here; MRF
-/// (Phase 5) definitions fail with a structured
-/// [`McpError::NotImplemented`] naming the delivering phase. Transient
+/// Steady SIMPLE, transient PIMPLE (Phase 4) and MRF rotating-zone
+/// cases (Phase 5, steady or frozen-rotor transient) are solved here.
+/// Transient
 /// snapshots are written to `<work_dir>/snapshots/step_XXXX.vtu` (plus
 /// `<work_dir>/result.pvd`) when a work directory is supplied, and kept
 /// in memory for PVD export / GIF animation.
@@ -131,17 +130,12 @@ pub fn solve_case_blocking(
     work_dir: Option<&std::path::Path>,
     control: &SolveControl,
 ) -> McpResult<CaseResultData> {
-    if definition.mrf.is_some() {
-        return Err(McpError::NotImplemented {
-            feature: "MRF rotating-zone solve",
-            phase: "Phase 5",
-        });
-    }
     let import = cfd_io::read_gmsh_msh(mesh_path, definition)?;
     let inlet_profile = inlet_profile_for(definition)?;
     if definition.solver == SolverKind::Transient {
         let mut config = TransientConfig::from_case(definition)?;
         config.inlet_profile = inlet_profile;
+        config.attach_mrf(&import.mesh, definition)?;
         let snapshots = Arc::new(Mutex::new(Vec::<SnapshotData>::new()));
         let callback: Option<SnapshotCallback> = if definition.snapshot_interval.is_some() {
             let mesh = import.mesh.clone();
@@ -204,13 +198,14 @@ pub fn solve_case_blocking(
             elapsed_seconds,
         });
     }
-    let config = SteadyConfig {
+    let mut config = SteadyConfig {
         inlet_profile,
         initial_velocity: definition
             .initial_velocity
             .unwrap_or(definition.inlet_velocity),
         ..SteadyConfig::from_case(definition, definition.effective_reference_velocity())
     };
+    config.attach_mrf(&import.mesh, definition)?;
     let started = Instant::now();
     let result = solve_steady(&import.mesh, &config, control)?;
     Ok(CaseResultData {
@@ -665,9 +660,9 @@ except Exception as err:\n\
     }
 
     #[test]
-    fn mrf_solve_fails_structured_and_transient_needs_a_mesh() {
-        // Transient is implemented (Phase 4): a missing mesh is an I/O
-        // error, not a not-implemented error.
+    fn mrf_and_transient_solves_need_a_real_mesh() {
+        // Transient (Phase 4) and MRF (Phase 5) are implemented: a missing
+        // mesh is an I/O error, not a not-implemented error.
         let mut definition = CaseDefinition::for_solver(SolverKind::Transient);
         definition.time_step = Some(0.01);
         definition.end_time = Some(1.0);
@@ -683,6 +678,7 @@ except Exception as err:\n\
                 zone_name: "rotor".to_owned(),
                 omega: 10.0,
                 centre: [0.0, 0.0],
+                rotating_wall_patches: vec!["blades".to_owned()],
             }),
             ..CaseDefinition::default()
         };
@@ -692,12 +688,6 @@ except Exception as err:\n\
             None,
             &SolveControl::new(),
         );
-        assert!(matches!(
-            result,
-            Err(McpError::NotImplemented {
-                phase: "Phase 5",
-                ..
-            })
-        ));
+        assert!(matches!(result, Err(McpError::Io(_))), "{result:?}");
     }
 }

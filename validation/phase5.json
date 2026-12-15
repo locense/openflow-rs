@@ -1,0 +1,690 @@
+{
+  "phase": 5,
+  "version": "0.7.0",
+  "couette": {
+    "analytic_torque_inner": -0.16755160819145565,
+    "dual_zone_mrf": {
+      "cells": 5120,
+      "converged": true,
+      "dual_zone_mrf": true,
+      "elapsed_seconds": 7.568013823,
+      "interface": {
+        "max_abs_excess_jump": 1.6695204326400148e-05,
+        "mean_excess_jump": 1.573804074150864e-05,
+        "radius": 1.4995829422195515
+      },
+      "iterations": 1583,
+      "profile": [
+        {
+          "r": 1.0122464787662595,
+          "u_theta": 0.9785670859226488,
+          "u_theta_analytic": 0.9797867510989737
+        },
+        {
+          "r": 1.037237710080982,
+          "u_theta": 0.9385787080772333,
+          "u_theta_analytic": 0.9397196368669303
+        },
+        {
+          "r": 1.062228999708771,
+          "u_theta": 0.9000750333826155,
+          "u_theta_analytic": 0.9011457833684395
+        },
+        {
+          "r": 1.0872203436280348,
+          "u_theta": 0.8629276606426757,
+          "u_theta_analytic": 0.8639622259084063
+        },
+        {
+          "r": 1.1122117381786798,
+          "u_theta": 0.8270668956497255,
+          "u_theta_analytic": 0.8280752530035724
+        },
+        {
+          "r": 1.1372031800223683,
+          "u_theta": 0.7924153841392967,
+          "u_theta_analytic": 0.7933993898064231
+        },
+        {
+          "r": 1.1621946661079343,
+          "u_theta": 0.7588952093820303,
+          "u_theta_analytic": 0.7598565126622323
+        },
+        {
+          "r": 1.187186193641159,
+          "u_theta": 0.7264347375121538,
+          "u_theta_analytic": 0.7273750754806068
+        },
+        {
+          "r": 1.2121777600582668,
+          "u_theta": 0.6949686068644926,
+          "u_theta_analytic": 0.6958894317883104
+        },
+        {
+          "r": 1.2371693630026603,
+          "u_theta": 0.6644367984003571,
+          "u_theta_analytic": 0.6653392389365964
+        },
+        {
+          "r": 1.2621610003043984,
+          "u_theta": 0.634784001624933,
+          "u_theta_analytic": 0.6356689330785614
+        },
+        {
+          "r": 1.2871526699620863,
+          "u_theta": 0.6059591676975598,
+          "u_theta_analytic": 0.6068272652998481
+        },
+        {
+          "r": 1.3121443701268118,
+          "u_theta": 0.5779151216970989,
+          "u_theta_analytic": 0.5787668907510861
+        },
+        {
+          "r": 1.3371360990878978,
+          "u_theta": 0.5506082011244403,
+          "u_theta_analytic": 0.5514440038489525
+        },
+        {
+          "r": 1.3621278552602267,
+          "u_theta": 0.5239979363755327,
+          "u_theta_analytic": 0.5248180136302156
+        },
+        {
+          "r": 1.3871196371729169,
+          "u_theta": 0.49804675710459795,
+          "u_theta_analytic": 0.4988512541956265
+        },
+        {
+          "r": 1.4121114434592257,
+          "u_theta": 0.47271973989534644,
+          "u_theta_analytic": 0.4735087258971529
+        },
+        {
+          "r": 1.4371032728474828,
+          "u_theta": 0.4479843867062337,
+          "u_theta_analytic": 0.4487578635267602
+        },
+        {
+          "r": 1.4620951241529818,
+          "u_theta": 0.4238104137723024,
+          "u_theta_analytic": 0.42456832827638985
+        },
+        {
+          "r": 1.4870869962706434,
+          "u_theta": 0.4001695531830035,
+          "u_theta_analytic": 0.400911820673165
+        },
+        {
+          "r": 1.5120788881684593,
+          "u_theta": 0.37703538261388847,
+          "u_theta_analytic": 0.37776191206330845
+        },
+        {
+          "r": 1.537070798881551,
+          "u_theta": 0.354383093697202,
+          "u_theta_analytic": 0.3550938925340099
+        },
+        {
+          "r": 1.5620627275067738,
+          "u_theta": 0.33218954771337966,
+          "u_theta_analytic": 0.33288463343252317
+        },
+        {
+          "r": 1.5870546731978978,
+          "u_theta": 0.31043307823299254,
+          "u_theta_analytic": 0.31111246287354766
+        },
+        {
+          "r": 1.612046635161153,
+          "u_theta": 0.28909336274482283,
+          "u_theta_analytic": 0.2897570528256913
+        },
+        {
+          "r": 1.6370386126512542,
+          "u_theta": 0.2681513167367458,
+          "u_theta_analytic": 0.2687993165396164
+        },
+        {
+          "r": 1.6620306049677347,
+          "u_theta": 0.24758899890575967,
+          "u_theta_analytic": 0.2482213152295537
+        },
+        {
+          "r": 1.6870226114516595,
+          "u_theta": 0.2273895278197235,
+          "u_theta_analytic": 0.22800617304863535
+        },
+        {
+          "r": 1.7120146314825357,
+          "u_theta": 0.20753700417272494,
+          "u_theta_analytic": 0.20813799951074807
+        },
+        {
+          "r": 1.7370066644756221,
+          "u_theta": 0.18801644075243376,
+          "u_theta_analytic": 0.18860181860882863
+        },
+        {
+          "r": 1.7619987098793273,
+          "u_theta": 0.1688136976154398,
+          "u_theta_analytic": 0.16938350396501445
+        },
+        {
+          "r": 1.7869907671729264,
+          "u_theta": 0.14991542313864822,
+          "u_theta_analytic": 0.15046971942201337
+        },
+        {
+          "r": 1.8119828358644192,
+          "u_theta": 0.13130899983435165,
+          "u_theta_analytic": 0.13184786455051634
+        },
+        {
+          "r": 1.8369749154885917,
+          "u_theta": 0.112982494540153,
+          "u_theta_analytic": 0.11350602460446169
+        },
+        {
+          "r": 1.8619670056052013,
+          "u_theta": 0.09492461270547321,
+          "u_theta_analytic": 0.09543292450633079
+        },
+        {
+          "r": 1.886959105797327,
+          "u_theta": 0.07712465631863714,
+          "u_theta_analytic": 0.07761788648883527
+        },
+        {
+          "r": 1.9119512156698557,
+          "u_theta": 0.05957248506132141,
+          "u_theta_analytic": 0.06005079105847455
+        },
+        {
+          "r": 1.9369433348480536,
+          "u_theta": 0.04225848024596634,
+          "u_theta_analytic": 0.04272204098098986
+        },
+        {
+          "r": 1.9619354629762988,
+          "u_theta": 0.025173511194560336,
+          "u_theta_analytic": 0.025622528019209945
+        },
+        {
+          "r": 1.9869275997168445,
+          "u_theta": 0.008308906431188293,
+          "u_theta_analytic": 0.008743602181056853
+        }
+      ],
+      "profile_max_abs_error": 0.00121966517632488,
+      "residuals": {
+        "continuity": 1.0276131090010664e-09,
+        "momentum_u": 9.98975380289476e-08,
+        "momentum_v": 9.989899343166963e-08,
+        "overall": 9.989899343166963e-08
+      },
+      "torque_inner": -0.1685803506049897,
+      "torque_outer": 0.16739463616674405,
+      "zones": [
+        {
+          "cells": 2560,
+          "name": "rotor"
+        },
+        {
+          "cells": 2560,
+          "name": "stator"
+        }
+      ]
+    },
+    "parameters": {
+      "interface_radius": 1.5,
+      "mu": 0.01,
+      "nr": 40,
+      "nt": 128,
+      "omega": 1.0,
+      "r1": 1.0,
+      "r2": 2.0,
+      "rho": 1.0
+    },
+    "single_domain": {
+      "cells": 5120,
+      "converged": true,
+      "dual_zone_mrf": false,
+      "elapsed_seconds": 6.406831892,
+      "interface": null,
+      "iterations": 1480,
+      "profile": [
+        {
+          "r": 1.0122464787662595,
+          "u_theta": 0.9785826610647932,
+          "u_theta_analytic": 0.9797867510989737
+        },
+        {
+          "r": 1.037237710080982,
+          "u_theta": 0.9386110902814953,
+          "u_theta_analytic": 0.9397196368669303
+        },
+        {
+          "r": 1.062228999708771,
+          "u_theta": 0.9000898498752657,
+          "u_theta_analytic": 0.9011457833684395
+        },
+        {
+          "r": 1.0872203436280348,
+          "u_theta": 0.8629353032311836,
+          "u_theta_analytic": 0.8639622259084063
+        },
+        {
+          "r": 1.1122117381786798,
+          "u_theta": 0.8270725840931686,
+          "u_theta_analytic": 0.8280752530035724
+        },
+        {
+          "r": 1.1372031800223683,
+          "u_theta": 0.7924202601257395,
+          "u_theta_analytic": 0.7933993898064231
+        },
+        {
+          "r": 1.1621946661079343,
+          "u_theta": 0.7588996083208359,
+          "u_theta_analytic": 0.7598565126622323
+        },
+        {
+          "r": 1.187186193641159,
+          "u_theta": 0.7264390402162628,
+          "u_theta_analytic": 0.7273750754806068
+        },
+        {
+          "r": 1.2121777600582668,
+          "u_theta": 0.6949731170125006,
+          "u_theta_analytic": 0.6958894317883104
+        },
+        {
+          "r": 1.2371693630026603,
+          "u_theta": 0.6644417004877083,
+          "u_theta_analytic": 0.6653392389365964
+        },
+        {
+          "r": 1.2621610003043984,
+          "u_theta": 0.6347893842128481,
+          "u_theta_analytic": 0.6356689330785614
+        },
+        {
+          "r": 1.2871526699620863,
+          "u_theta": 0.6059650513271043,
+          "u_theta_analytic": 0.6068272652998481
+        },
+        {
+          "r": 1.3121443701268118,
+          "u_theta": 0.577921477169203,
+          "u_theta_analytic": 0.5787668907510861
+        },
+        {
+          "r": 1.3371360990878978,
+          "u_theta": 0.5506149615019642,
+          "u_theta_analytic": 0.5514440038489525
+        },
+        {
+          "r": 1.3621278552602267,
+          "u_theta": 0.524005005473912,
+          "u_theta_analytic": 0.5248180136302156
+        },
+        {
+          "r": 1.3871196371729169,
+          "u_theta": 0.4980540183413176,
+          "u_theta_analytic": 0.4988512541956265
+        },
+        {
+          "r": 1.4121114434592257,
+          "u_theta": 0.4727270630775368,
+          "u_theta_analytic": 0.4735087258971529
+        },
+        {
+          "r": 1.4371032728474828,
+          "u_theta": 0.4479916298208968,
+          "u_theta_analytic": 0.4487578635267602
+        },
+        {
+          "r": 1.4620951241529818,
+          "u_theta": 0.4238174260419126,
+          "u_theta_analytic": 0.42456832827638985
+        },
+        {
+          "r": 1.4870869962706434,
+          "u_theta": 0.40017618704417857,
+          "u_theta_analytic": 0.400911820673165
+        },
+        {
+          "r": 1.5120788881684593,
+          "u_theta": 0.3770415136686421,
+          "u_theta_analytic": 0.37776191206330845
+        },
+        {
+          "r": 1.537070798881551,
+          "u_theta": 0.3543887186191703,
+          "u_theta_analytic": 0.3550938925340099
+        },
+        {
+          "r": 1.5620627275067738,
+          "u_theta": 0.33219468821837084,
+          "u_theta_analytic": 0.33288463343252317
+        },
+        {
+          "r": 1.5870546731978978,
+          "u_theta": 0.31043776129399225,
+          "u_theta_analytic": 0.31111246287354766
+        },
+        {
+          "r": 1.612046635161153,
+          "u_theta": 0.2890976146098793,
+          "u_theta_analytic": 0.2897570528256913
+        },
+        {
+          "r": 1.6370386126512542,
+          "u_theta": 0.26815516248383686,
+          "u_theta_analytic": 0.2687993165396164
+        },
+        {
+          "r": 1.6620306049677347,
+          "u_theta": 0.24759246268913018,
+          "u_theta_analytic": 0.2482213152295537
+        },
+        {
+          "r": 1.6870226114516595,
+          "u_theta": 0.22739263280297584,
+          "u_theta_analytic": 0.22800617304863535
+        },
+        {
+          "r": 1.7120146314825357,
+          "u_theta": 0.20753977237417912,
+          "u_theta_analytic": 0.20813799951074807
+        },
+        {
+          "r": 1.7370066644756221,
+          "u_theta": 0.18801889290797674,
+          "u_theta_analytic": 0.18860181860882863
+        },
+        {
+          "r": 1.7619987098793273,
+          "u_theta": 0.16881585306954447,
+          "u_theta_analytic": 0.16938350396501445
+        },
+        {
+          "r": 1.7869907671729264,
+          "u_theta": 0.14991729975626092,
+          "u_theta_analytic": 0.15046971942201337
+        },
+        {
+          "r": 1.8119828358644192,
+          "u_theta": 0.1313106139300847,
+          "u_theta_analytic": 0.13184786455051634
+        },
+        {
+          "r": 1.8369749154885917,
+          "u_theta": 0.11298386082335853,
+          "u_theta_analytic": 0.11350602460446169
+        },
+        {
+          "r": 1.8619670056052013,
+          "u_theta": 0.09492574424098599,
+          "u_theta_analytic": 0.09543292450633079
+        },
+        {
+          "r": 1.886959105797327,
+          "u_theta": 0.07712556450220966,
+          "u_theta_analytic": 0.07761788648883527
+        },
+        {
+          "r": 1.9119512156698557,
+          "u_theta": 0.05957317960937028,
+          "u_theta_analytic": 0.06005079105847455
+        },
+        {
+          "r": 1.9369433348480536,
+          "u_theta": 0.04225896919908436,
+          "u_theta_analytic": 0.04272204098098986
+        },
+        {
+          "r": 1.9619354629762988,
+          "u_theta": 0.025173800934787553,
+          "u_theta_analytic": 0.025622528019209945
+        },
+        {
+          "r": 1.9869275997168445,
+          "u_theta": 0.00830900171071479,
+          "u_theta_analytic": 0.008743602181056853
+        }
+      ],
+      "profile_max_abs_error": 0.0012040900341805383,
+      "residuals": {
+        "continuity": 9.389576518411619e-10,
+        "momentum_u": 9.978798857647194e-08,
+        "momentum_v": 9.978777869480308e-08,
+        "overall": 9.978798857647194e-08
+      },
+      "torque_inner": -0.16850239008665088,
+      "torque_outer": 0.1673965557071558,
+      "zones": [
+        {
+          "cells": 5120,
+          "name": "fluid"
+        }
+      ]
+    },
+    "torque_relative_difference": 0.0004626671366424763,
+    "figure": "figures/phase5_couette.png"
+  },
+  "impeller": {
+    "operating_point": {
+      "rho": 1.0,
+      "mu": 0.01,
+      "omega": 2.0,
+      "re_omega_definition": "rho*omega*R_tip^2/mu",
+      "re_omega": 128.00000000000003,
+      "geometry": {
+        "eye_radius": 0.35,
+        "blade_tip_radius": 0.8,
+        "rotor_interface_radius": 0.85,
+        "outer_radius": 1.0,
+        "blade_thickness": 0.03,
+        "blade_shape": "radial straight"
+      },
+      "inlet": "hub eye radial inflow u_r=+0.25 (outward into the passages), u_theta=0",
+      "outlet": "outer circle pressure outlet p=0 (inletOutlet)",
+      "definitions": {
+        "delta_p_total": "mass-weighted total pressure (p + rho|u|^2/2) outlet minus inlet",
+        "torque_on_fluid": "-torque_fluid_on_blades (wall_torque with -mu*omega curvature correction)",
+        "shaft_power": "omega * torque_on_fluid",
+        "efficiency": "Q_in * delta_p_total / shaft_power"
+      }
+    },
+    "runs": {
+      "6": {
+        "angular_momentum_flux_out": 0.6597917305696992,
+        "backflow": {
+          "backflow_faces": 69,
+          "backflow_fraction": 0.30131004366812225,
+          "outlet_faces": 229
+        },
+        "blade_pressure_side_mean_p": -0.5557475117068568,
+        "blade_suction_side_mean_p": -1.2056499306680986,
+        "case": "impeller6-mrf",
+        "cells": 8883,
+        "converged": true,
+        "delta_p_total": 2.0779854664540607,
+        "efficiency": 0.5120687078595222,
+        "elapsed_seconds": 35.772752082,
+        "flow_rate_in": 0.5046498947820679,
+        "flow_rate_out": 0.5046499310367257,
+        "iterations": 2637,
+        "mass_balance": {
+          "gross_flux": 7.343420740754107,
+          "net_flux": 3.625465767073503e-08,
+          "relative_imbalance": 4.937025801821616e-09
+        },
+        "mesh_path": "/home/hatch/workspace/openflow-rs/cases/phase5-validation/impeller6.msh",
+        "residuals": {
+          "continuity": 1.4255904474411602e-09,
+          "momentum_u": 9.86256347278655e-07,
+          "momentum_v": 9.946712565015362e-07,
+          "overall": 9.946712565015362e-07
+        },
+        "shaft_power": 2.047879768689927,
+        "torque_fluid_on_blades": -1.0239398843449634,
+        "torque_on_fluid": 1.0239398843449634,
+        "total_pressure_in": -1.2169122721682801,
+        "total_pressure_out": 0.8610731942857804,
+        "zones": [
+          {
+            "cells": 6081,
+            "name": "rotor"
+          },
+          {
+            "cells": 2802,
+            "name": "stator"
+          }
+        ],
+        "blades": 6,
+        "mesh": {
+          "cells": 8883,
+          "zones": {
+            "rotor": 6081,
+            "stator": 2802
+          },
+          "patches": [
+            "inlet",
+            "blades",
+            "outlet"
+          ],
+          "max_non_orthogonality_deg": 21.442762891798395
+        }
+      },
+      "4": {
+        "angular_momentum_flux_out": 0.6412552507697145,
+        "backflow": {
+          "backflow_faces": 143,
+          "backflow_fraction": 0.6244541484716157,
+          "outlet_faces": 229
+        },
+        "blade_pressure_side_mean_p": 0.1403722697392248,
+        "blade_suction_side_mean_p": -0.7232811436570001,
+        "case": "impeller4-mrf",
+        "cells": 8807,
+        "converged": true,
+        "delta_p_total": 1.3838201639281196,
+        "efficiency": 0.4092716193146171,
+        "elapsed_seconds": 20.806456815,
+        "flow_rate_in": 0.519637227708257,
+        "flow_rate_out": 0.5196371921721966,
+        "iterations": 1418,
+        "mass_balance": {
+          "gross_flux": 5.915184709213443,
+          "net_flux": -3.5536060800575586e-08,
+          "relative_imbalance": 6.007599516753029e-09
+        },
+        "mesh_path": "/home/hatch/workspace/openflow-rs/cases/phase5-validation/impeller4.msh",
+        "residuals": {
+          "continuity": 2.0405455169444017e-09,
+          "momentum_u": 9.790836679988202e-07,
+          "momentum_v": 9.917610279965643e-07,
+          "overall": 9.917610279965643e-07
+        },
+        "shaft_power": 1.7569859225386846,
+        "torque_fluid_on_blades": -0.8784929612693423,
+        "torque_on_fluid": 0.8784929612693423,
+        "total_pressure_in": -0.6198273927882446,
+        "total_pressure_out": 0.7639927711398748,
+        "zones": [
+          {
+            "cells": 5995,
+            "name": "rotor"
+          },
+          {
+            "cells": 2812,
+            "name": "stator"
+          }
+        ],
+        "blades": 4,
+        "mesh": {
+          "cells": 8807,
+          "zones": {
+            "rotor": 5995,
+            "stator": 2812
+          },
+          "patches": [
+            "inlet",
+            "blades",
+            "outlet"
+          ],
+          "max_non_orthogonality_deg": 23.1427901633256
+        }
+      }
+    },
+    "figure": "figures/phase5_impeller.png"
+  },
+  "mcp_e2e": {
+    "mesh": {
+      "mesh_id": "mesh-0003",
+      "cells": 2064,
+      "zones": {
+        "rotor": 1439,
+        "stator": 625
+      }
+    },
+    "inspect_zones": {
+      "rotor": 1439,
+      "stator": 625
+    },
+    "case_id": "case-0001",
+    "elapsed_seconds": 1.6610031127929688,
+    "progress_notifications": 29,
+    "summary": null,
+    "wall_torque": {
+      "case_id": "case-0001",
+      "centre": [
+        0.0,
+        0.0
+      ],
+      "omega": 0.0,
+      "patch": "blades",
+      "raw_torque_z": -0.9712033493074538,
+      "symmetry_multiplier": 1.0,
+      "torque_z": -0.9712033493074538
+    },
+    "wall_forces": {
+      "blades": {
+        "cd": 0.0041666175330454585,
+        "cl": -0.00442724272880991,
+        "force": [
+          0.008533232707677101,
+          -0.009066993108602697
+        ],
+        "pressure_force": [
+          0.007412961019745139,
+          -0.007671884541054989
+        ],
+        "raw_force": [
+          0.008533232707677101,
+          -0.009066993108602697
+        ],
+        "viscous_force": [
+          0.0011202716879319622,
+          -0.001395108567547707
+        ]
+      }
+    },
+    "render": {
+      "path": "/home/hatch/workspace/openflow-rs/cases/phase5-mcp-e2e/case-0001/render_velocity.png",
+      "file_bytes": 134182,
+      "width": 1500,
+      "height": 900
+    },
+    "export_vtu": {
+      "path": "/home/hatch/workspace/openflow-rs/cases/phase5-mcp-e2e/case-0001/result.vtu",
+      "file_bytes": 340798,
+      "cells": 2064
+    },
+    "stdout_lines": 44
+  },
+  "elapsed_seconds": 80.0116400718689
+}

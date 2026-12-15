@@ -143,6 +143,7 @@ fn bc_kind_name(bc: &BoundaryCondition) -> &'static str {
         BoundaryCondition::Inlet { .. } => "inlet",
         BoundaryCondition::PressureOutlet { .. } => "pressure_outlet",
         BoundaryCondition::Symmetry => "symmetry",
+        BoundaryCondition::RotatingWall { .. } => "rotating_wall",
     }
 }
 
@@ -274,8 +275,7 @@ pub fn inlet_profile_for(case: &CaseDefinition) -> CliResult<Option<InletProfile
                 ))
             } else {
                 Err(CliError::Solve(
-                    "distinct parabolic profiles on multiple inlets are not supported yet"
-                        .to_owned(),
+                    "distinct inlet profiles on multiple inlets are not supported yet".to_owned(),
                 ))
             }
         }
@@ -292,11 +292,6 @@ pub fn run_steady_case(case_path: &Path, mesh_arg: Option<&str>) -> CliResult<St
             "case is transient; use run_transient_case / the solve command".to_owned(),
         ));
     }
-    if case.mrf.is_some() {
-        return Err(CliError::Solve(
-            "MRF rotating-zone solve is not implemented yet (scheduled for Phase 5)".to_owned(),
-        ));
-    }
     let mesh_path = resolve_mesh_path(case_path, &case, mesh_arg)?;
     let import = cfd_io::read_gmsh_msh(&mesh_path, &case)?;
     let mesh = &import.mesh;
@@ -304,11 +299,12 @@ pub fn run_steady_case(case_path: &Path, mesh_arg: Option<&str>) -> CliResult<St
     let inlet_profile = inlet_profile_for(&case)?;
 
     let reference_velocity = case.effective_reference_velocity();
-    let config = SteadyConfig {
+    let mut config = SteadyConfig {
         inlet_profile,
-        initial_velocity: case.inlet_velocity,
+        initial_velocity: case.initial_velocity.unwrap_or(case.inlet_velocity),
         ..SteadyConfig::from_case(&case, reference_velocity)
     };
+    config.attach_mrf(mesh, &case)?;
     let control = SolveControl::new();
     let started = std::time::Instant::now();
     let result = solve_steady(mesh, &config, &control)?;
@@ -355,15 +351,11 @@ pub fn run_transient_case(
             "case is steady; use run_steady_case / the solve command".to_owned(),
         ));
     }
-    if case.mrf.is_some() {
-        return Err(CliError::Solve(
-            "MRF rotating-zone solve is not implemented yet (scheduled for Phase 5)".to_owned(),
-        ));
-    }
     let mesh_path = resolve_mesh_path(case_path, &case, mesh_arg)?;
     let import = cfd_io::read_gmsh_msh(&mesh_path, &case)?;
     let mut config = TransientConfig::from_case(&case)?;
     config.inlet_profile = inlet_profile_for(&case)?;
+    config.attach_mrf(&import.mesh, &case)?;
 
     let entries = Arc::new(std::sync::Mutex::new(Vec::<cfd_io::PvdEntry>::new()));
     let callback: Option<SnapshotCallback> = output_dir.map(|dir| {
@@ -467,7 +459,7 @@ fn solve_transient_command(
     let mass = mass_balance(mesh, &result.face_flux);
     let mut wall_forces = serde_json::Map::new();
     for patch in mesh.patches() {
-        if matches!(patch.bc, BoundaryCondition::Wall { .. }) {
+        if patch.bc.is_wall() {
             let force = wall_force(
                 mesh,
                 &patch.name,
@@ -632,7 +624,7 @@ fn solve(args: &[String]) -> CliResult<String> {
     let mass = mass_balance(mesh, &result.face_flux);
     let mut wall_forces = serde_json::Map::new();
     for patch in mesh.patches() {
-        if matches!(patch.bc, BoundaryCondition::Wall { .. }) {
+        if patch.bc.is_wall() {
             let force = wall_force(
                 mesh,
                 &patch.name,
@@ -656,9 +648,32 @@ fn solve(args: &[String]) -> CliResult<String> {
         }
     }
     let fin = result.final_residuals();
+    let mut wall_torques = serde_json::Map::new();
+    for patch in mesh.patches() {
+        if patch.bc.is_wall() {
+            let torque = cfd_core::postprocess::wall_torque(
+                mesh,
+                &patch.name,
+                &result.u,
+                &result.v,
+                &result.p,
+                case.dynamic_viscosity,
+                cfd_core::postprocess::WallRotation {
+                    centre: case.mrf.as_ref().map(|m| m.centre).unwrap_or([0.0, 0.0]),
+                    omega: 0.0,
+                },
+            )?;
+            wall_torques.insert(patch.name.clone(), json!(torque));
+        }
+    }
     let summary = json!({
         "case": case.name,
         "solver": "steady",
+        "mrf": case.mrf.as_ref().map(|m| json!({
+            "zone_name": m.zone_name, "omega": m.omega, "centre": m.centre,
+            "rotating_wall_patches": m.rotating_wall_patches,
+        })),
+        "wall_torques": wall_torques,
         "mesh_path": mesh_path.display().to_string(),
         "mesh": mesh_summary_json(&import),
         "density": case.density,

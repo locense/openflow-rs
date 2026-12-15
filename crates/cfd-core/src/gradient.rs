@@ -230,6 +230,13 @@ pub fn velocity_boundary_values(
                 BoundaryCondition::Wall { velocity } | BoundaryCondition::Inlet { velocity } => {
                     velocity[component]
                 }
+                BoundaryCondition::RotatingWall { centre, omega } => {
+                    let point = face.centre;
+                    [
+                        -omega * (point[1] - centre[1]),
+                        omega * (point[0] - centre[0]),
+                    ][component]
+                }
                 BoundaryCondition::PressureOutlet { .. } | BoundaryCondition::Symmetry => {
                     cell_values[face.owner]
                 }

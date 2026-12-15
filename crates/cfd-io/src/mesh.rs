@@ -8,15 +8,15 @@
 //!
 //! Supported element types: 1 (Line2, boundary), 2 (Tri3), 3 (Quad4) and
 //! 15 (Point1, ignored). Multi-region meshes (several 2D physical
-//! surfaces, Phase 5 MRF) are already represented as [`CellZone`]s with a
-//! per-cell zone index; the solver consumes the single co-node mesh.
+//! surfaces, Phase 5 MRF) become co-node [`CellZone`]s partitioning the
+//! single mesh; zone coverage/overlap is validated (structured errors).
 //! Binary `.msh` files are rejected with a structured error asking for
 //! ASCII output (`Mesh.Binary = 0`, the Gmsh default).
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use cfd_core::mesh::{BoundaryCondition, Patch, UnstructuredMesh};
+use cfd_core::mesh::{BoundaryCondition, CellZone, Patch, UnstructuredMesh};
 use cfd_core::{BoundaryKind, CaseDefinition};
 
 use crate::error::{IoError, IoResult};
@@ -38,17 +38,8 @@ impl MeshFormat {
     }
 }
 
-/// A named set of cells from one 2D physical surface.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CellZone {
-    /// Physical surface name (e.g. `"fluid"`, `"rotor"`).
-    pub name: String,
-    /// Cell indices belonging to this zone.
-    pub cells: Vec<usize>,
-}
-
 /// Result of importing a Gmsh mesh: the face-based mesh plus zone and
-/// physical-name metadata needed by inspection / MRF (Phase 5).
+/// physical-name metadata needed by inspection / MRF.
 #[derive(Debug, Clone)]
 pub struct GmshImport {
     /// Face-based unstructured mesh with named patches.
@@ -433,11 +424,34 @@ fn build_import(
     // interfaces in multi-block meshes (skipped), unless they turn out to
     // lie on the domain boundary (error below).
     let mut raw_unnamed_lines: Vec<(i64, i64, i64)> = Vec::new();
+    let has_physical_surfaces = physical_names.iter().any(|(dim, _, _)| *dim == 2);
     for (dim, entity, elem_type, nodes) in elements {
         match (dim, elem_type) {
             (2, 2) | (2, 3) => {
-                let zone = entity_physical_name(physical_names, entities, 2, *entity)
-                    .unwrap_or_else(|| "fluid".to_owned());
+                let names = entity_physical_names(physical_names, entities, 2, *entity);
+                if names.len() > 1 {
+                    return Err(parse_err(
+                        0,
+                        format!(
+                            "surface entity {entity} belongs to {} physical surfaces                              ({}); cell zones must not overlap",
+                            names.len(),
+                            names.join(", ")
+                        ),
+                    ));
+                }
+                let zone = match names.into_iter().next() {
+                    Some(name) => name,
+                    None if has_physical_surfaces => {
+                        return Err(parse_err(
+                            0,
+                            format!(
+                                "surface entity {entity} has no physical surface;                                  cell zones must cover every cell (add a Physical                                  Surface group in Gmsh)"
+                            ),
+                        ));
+                    }
+                    // Legacy single-region mesh without physical surfaces.
+                    None => "fluid".to_owned(),
+                };
                 raw_cells.push(nodes.clone());
                 raw_cell_zone_names.push(zone);
             }
@@ -462,6 +476,24 @@ fn build_import(
             0,
             "mesh contains no 2D cells (Tri3/Quad4 surface elements)",
         ));
+    }
+    {
+        // Overlapping zones would duplicate cells (same node set in two
+        // physical surfaces); reject instead of silently double-counting.
+        let mut seen_cells: std::collections::HashSet<Vec<i64>> = std::collections::HashSet::new();
+        for (ci, cell) in raw_cells.iter().enumerate() {
+            let mut key = cell.clone();
+            key.sort_unstable();
+            if !seen_cells.insert(key) {
+                return Err(parse_err(
+                    0,
+                    format!(
+                        "cell {ci} (zone `{}`) duplicates another cell;                          cell zones must not overlap",
+                        raw_cell_zone_names[ci]
+                    ),
+                ));
+            }
+        }
     }
     if raw_boundary.is_empty() {
         return Err(parse_err(
@@ -562,25 +594,29 @@ fn build_import(
         boundary_faces.push((remap(*a)?, remap(*b)?, patch));
     }
 
-    let mesh = UnstructuredMesh::from_cells(nodes, cells, patches, &boundary_faces)?;
-
-    // Cell zones (full coverage, no overlap by construction).
-    let mut cell_zones: Vec<CellZone> = Vec::new();
+    // Cell zones in first-appearance order; the core constructor
+    // validates the partition (full coverage, unique names, no empty zone).
+    let mut zone_names: Vec<String> = Vec::new();
     let mut cell_zone_of: Vec<usize> = Vec::with_capacity(raw_cell_zone_names.len());
-    for (ci, name) in raw_cell_zone_names.iter().enumerate() {
-        let zone = match cell_zones.iter().position(|z| &z.name == name) {
+    for name in &raw_cell_zone_names {
+        let zone = match zone_names.iter().position(|z| z == name) {
             Some(z) => z,
             None => {
-                cell_zones.push(CellZone {
-                    name: name.clone(),
-                    cells: Vec::new(),
-                });
-                cell_zones.len() - 1
+                zone_names.push(name.clone());
+                zone_names.len() - 1
             }
         };
-        cell_zones[zone].cells.push(ci);
         cell_zone_of.push(zone);
     }
+    let mesh = UnstructuredMesh::from_cells_with_zones(
+        nodes,
+        cells,
+        patches,
+        &boundary_faces,
+        zone_names,
+        cell_zone_of.clone(),
+    )?;
+    let cell_zones: Vec<CellZone> = mesh.cell_zones().to_vec();
 
     Ok(GmshImport {
         mesh,
@@ -596,10 +632,31 @@ fn entity_physical_name(
     dim: i64,
     entity: i64,
 ) -> Option<String> {
-    let tags = entities.physical.get(&(dim, entity))?;
-    // First physical tag that has a name wins.
-    tags.iter()
-        .find_map(|&tag| physical_name(physical_names, dim, tag).map(str::to_owned))
+    entity_physical_names(physical_names, entities, dim, entity)
+        .into_iter()
+        .next()
+}
+
+/// All distinct physical names of an entity (more than one on a surface
+/// means overlapping cell zones).
+fn entity_physical_names(
+    physical_names: &[(i64, i64, String)],
+    entities: &Entities,
+    dim: i64,
+    entity: i64,
+) -> Vec<String> {
+    let Some(tags) = entities.physical.get(&(dim, entity)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for &tag in tags {
+        if let Some(name) = physical_name(physical_names, dim, tag) {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
 }
 
 /// Boundary condition for a patch under a case definition: explicit
@@ -608,6 +665,15 @@ fn entity_physical_name(
 /// pressure outlet at 0, `symmetry*`/`sym*` -> symmetry, else no-slip
 /// wall). Matching is case-insensitive.
 pub fn boundary_condition_for(case: &CaseDefinition, patch_name: &str) -> BoundaryCondition {
+    // MRF rotating wall patches rotate rigidly with the zone.
+    if let Some(mrf) = &case.mrf {
+        if mrf.rotating_wall_patches.iter().any(|n| n == patch_name) {
+            return BoundaryCondition::RotatingWall {
+                centre: mrf.centre,
+                omega: mrf.omega,
+            };
+        }
+    }
     if let Some(b) = case.boundary(patch_name) {
         return match b.kind {
             BoundaryKind::Wall => BoundaryCondition::Wall {
@@ -620,6 +686,10 @@ pub fn boundary_condition_for(case: &CaseDefinition, patch_name: &str) -> Bounda
                 pressure: b.pressure,
             },
             BoundaryKind::Symmetry => BoundaryCondition::Symmetry,
+            BoundaryKind::RotatingWall => BoundaryCondition::RotatingWall {
+                centre: b.centre,
+                omega: b.omega,
+            },
         };
     }
     let lower = patch_name.to_ascii_lowercase();
@@ -791,6 +861,84 @@ $EndElements
         assert!(parse_gmsh_msh_str(&missing, &wall_bc).is_err());
         assert!(parse_gmsh_msh_str("not a mesh", &wall_bc).is_err());
         assert!(parse_gmsh_msh_str("", &wall_bc).is_err());
+    }
+
+    #[test]
+    fn parses_two_cell_zones_and_rejects_overlap_and_uncovered() -> TestResult {
+        let case = CaseDefinition::default();
+        // Two surface entities / two physical surfaces: one cell each.
+        let two_zones = TINY_MSH
+            .replace("$PhysicalNames\n5\n", "$PhysicalNames\n6\n")
+            .replace("2 5 \"fluid\"\n", "2 5 \"stator\"\n2 6 \"rotor\"\n")
+            .replace("$Entities\n4 4 1 0\n", "$Entities\n4 4 2 0\n")
+            .replace(
+                "1 0 0 0 1 1 0 1 5 4 1 2 3 4\n",
+                "1 0 0 0 1 1 0 1 5 4 1 2 3 4\n2 0 0 0 1 1 0 1 6 4 1 2 3 4\n",
+            )
+            .replace("$Elements\n5 6 1 6\n", "$Elements\n6 6 1 6\n")
+            .replace(
+                "2 1 2 2\n5 10 20 30\n6 10 40 30\n",
+                "2 1 2 1\n5 10 20 30\n2 2 2 1\n6 10 40 30\n",
+            );
+        let import = parse_gmsh_msh_str(&two_zones, &|name| boundary_condition_for(&case, name))?;
+        assert_eq!(import.cell_zones.len(), 2);
+        assert_eq!(import.cell_zones[0].name, "stator");
+        assert_eq!(import.cell_zones[1].name, "rotor");
+        assert_eq!(import.cell_zone_of, [0, 1]);
+        assert_eq!(import.mesh.cell_zones().len(), 2);
+
+        // Overlapping zones: one surface entity in two physical surfaces.
+        let overlap = TINY_MSH
+            .replace("$PhysicalNames\n5\n", "$PhysicalNames\n6\n")
+            .replace("2 5 \"fluid\"\n", "2 5 \"fluid\"\n2 6 \"rotor\"\n")
+            .replace(
+                "1 0 0 0 1 1 0 1 5 4 1 2 3 4\n",
+                "1 0 0 0 1 1 0 2 5 6 4 1 2 3 4\n",
+            );
+        let err = parse_gmsh_msh_str(&overlap, &wall_bc);
+        assert!(matches!(err, Err(IoError::GmshParse { .. })), "{err:?}");
+
+        // Uncovered: physical surfaces exist but the entity has none.
+        let uncovered = TINY_MSH.replace(
+            "1 0 0 0 1 1 0 1 5 4 1 2 3 4\n",
+            "1 0 0 0 1 1 0 0 4 1 2 3 4\n",
+        );
+        assert!(parse_gmsh_msh_str(&uncovered, &wall_bc).is_err());
+
+        // Duplicated cell (same node set twice) = overlapping zones.
+        let duplicate = TINY_MSH.replace("6 10 40 30", "6 10 20 30");
+        assert!(parse_gmsh_msh_str(&duplicate, &wall_bc).is_err());
+
+        // Legacy single-region mesh without any physical surface.
+        let legacy = TINY_MSH
+            .replace("$PhysicalNames\n5\n", "$PhysicalNames\n4\n")
+            .replace("2 5 \"fluid\"\n", "")
+            .replace(
+                "1 0 0 0 1 1 0 1 5 4 1 2 3 4\n",
+                "1 0 0 0 1 1 0 0 4 1 2 3 4\n",
+            );
+        let import = parse_gmsh_msh_str(&legacy, &wall_bc)?;
+        assert_eq!(import.cell_zones.len(), 1);
+        assert_eq!(import.cell_zones[0].name, "fluid");
+        assert_eq!(import.cell_zones[0].cells.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn mrf_rotating_wall_patch_becomes_rotating_wall_bc() {
+        let case = CaseDefinition {
+            mrf: Some(cfd_core::MrfSettings {
+                zone_name: "rotor".to_owned(),
+                omega: 2.0,
+                centre: [0.0, 0.0],
+                rotating_wall_patches: vec!["blades".to_owned()],
+            }),
+            ..CaseDefinition::default()
+        };
+        assert!(matches!(
+            boundary_condition_for(&case, "blades"),
+            BoundaryCondition::RotatingWall { omega, .. } if omega == 2.0
+        ));
     }
 
     #[test]

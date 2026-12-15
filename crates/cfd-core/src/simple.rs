@@ -24,6 +24,7 @@ use crate::linalg::{
     PcgWorkspace, PreconditionerKind,
 };
 use crate::mesh::{BoundaryCondition, UnstructuredMesh};
+use crate::mrf::{coriolis_source, relative_flux, MrfConfig};
 use crate::solve_control::{SolveControl, SolveProgress};
 
 /// Spatially varying inlet velocity profile `u(x)`.
@@ -60,6 +61,9 @@ pub struct SteadyConfig {
     pub inlet_profile: Option<InletProfile>,
     /// Initial velocity field value.
     pub initial_velocity: [f64; 2],
+    /// Optional MRF rotating zone (Phase 5, absolute-velocity
+    /// formulation). Resolve with [`SteadyConfig::attach_mrf`].
+    pub mrf: Option<MrfConfig>,
 }
 
 impl Default for SteadyConfig {
@@ -79,6 +83,7 @@ impl Default for SteadyConfig {
             non_orthogonal_correctors: 1,
             inlet_profile: None,
             initial_velocity: [0.0, 0.0],
+            mrf: None,
         }
     }
 }
@@ -100,6 +105,17 @@ impl SteadyConfig {
             reference_velocity,
             ..Self::default()
         }
+    }
+
+    /// Resolve the case MRF settings (if any) against the mesh zones and
+    /// attach them. Structured error when the named zone / rotating wall
+    /// patch does not exist.
+    pub fn attach_mrf(&mut self, mesh: &UnstructuredMesh, case: &CaseDefinition) -> CoreResult<()> {
+        self.mrf = match &case.mrf {
+            Some(settings) => Some(MrfConfig::from_settings(mesh, settings)?),
+            None => None,
+        };
+        Ok(())
     }
 
     pub(crate) fn validate(&self) -> CoreResult<()> {
@@ -295,8 +311,19 @@ pub(crate) fn boundary_velocity(
 ) -> Option<[f64; 2]> {
     let face = &mesh.faces()[face_id];
     let patch = face.patch?;
+    // MRF rotating wall patches move rigidly with the zone, whatever
+    // uniform velocity the patch was declared with.
+    if let Some(mrf) = &config.mrf {
+        if mrf.patch_rotates(patch) {
+            return Some(mrf.frame_velocity(face.centre));
+        }
+    }
     match mesh.patches()[patch].bc {
         BoundaryCondition::Wall { velocity } => Some(velocity),
+        BoundaryCondition::RotatingWall { centre, omega } => Some([
+            -omega * (face.centre[1] - centre[1]),
+            omega * (face.centre[0] - centre[0]),
+        ]),
         BoundaryCondition::Inlet { velocity } => Some(match &config.inlet_profile {
             Some(profile) => profile(face.centre),
             None => velocity,
@@ -320,6 +347,8 @@ pub(crate) fn assemble_momentum(
     ws: &mut Workspace,
     p: &[f64],
     face_flux: &[f64],
+    u: &[f64],
+    v: &[f64],
 ) {
     let mu = config.viscosity;
     ws.mom_matrix.zero_values();
@@ -344,11 +373,33 @@ pub(crate) fn assemble_momentum(
                 let [pos_on, pos_no] = ws.face_pos[fi];
                 let diag_o = ws.mom_matrix.diag_pos(owner);
                 let diag_n = ws.mom_matrix.diag_pos(nb);
+                // MRF: momentum convection uses the relative flux
+                // F_r = F_abs - rho (omega x r_f) . S_f on the rotating
+                // side of the face (absolute flux on the stationary side;
+                // both coincide on a circular interface where the frame
+                // velocity is tangential). Continuity keeps F_abs.
+                let mrf = config.mrf.as_ref();
+                let f_owner = relative_flux(
+                    mrf,
+                    mrf.map(|m| m.cell_rotates(owner)).unwrap_or(false),
+                    config.density,
+                    face.centre,
+                    face.sf,
+                    f,
+                );
+                let f_neigh = relative_flux(
+                    mrf,
+                    mrf.map(|m| m.cell_rotates(nb)).unwrap_or(false),
+                    config.density,
+                    face.centre,
+                    face.sf,
+                    f,
+                );
                 // Convection (upwind implicit) + orthogonal diffusion.
-                ws.mom_matrix.add_at(diag_o, f.max(0.0) + diff);
-                ws.mom_matrix.add_at(pos_on, f.min(0.0) - diff);
-                ws.mom_matrix.add_at(diag_n, (-f).max(0.0) + diff);
-                ws.mom_matrix.add_at(pos_no, (-f).min(0.0) - diff);
+                ws.mom_matrix.add_at(diag_o, f_owner.max(0.0) + diff);
+                ws.mom_matrix.add_at(pos_on, f_owner.min(0.0) - diff);
+                ws.mom_matrix.add_at(diag_n, (-f_neigh).max(0.0) + diff);
+                ws.mom_matrix.add_at(pos_no, (-f_neigh).min(0.0) - diff);
                 // Explicit non-orthogonal diffusion correction.
                 let g = face.interp_g;
                 let gu_f = [
@@ -365,16 +416,17 @@ pub(crate) fn assemble_momentum(
                 ws.rhs_v[owner] += corr_v;
                 ws.rhs_u[nb] -= corr_u;
                 ws.rhs_v[nb] -= corr_v;
-                // Deferred second-order upwind correction (limited).
-                let up = if f >= 0.0 { owner } else { nb };
-                let dx = face.centre[0] - centres[up][0];
-                let dy = face.centre[1] - centres[up][1];
-                let du = ws.limiter_u[up] * (ws.grad_u[up][0] * dx + ws.grad_u[up][1] * dy);
-                let dv = ws.limiter_v[up] * (ws.grad_v[up][0] * dx + ws.grad_v[up][1] * dy);
-                ws.rhs_u[owner] -= f * du;
-                ws.rhs_v[owner] -= f * dv;
-                ws.rhs_u[nb] += f * du;
-                ws.rhs_v[nb] += f * dv;
+                // Deferred second-order upwind correction (limited), per
+                // side so MRF relative fluxes upwind consistently.
+                for (cell, flux, sign) in [(owner, f_owner, -1.0), (nb, f_neigh, 1.0)] {
+                    let up = if flux >= 0.0 { owner } else { nb };
+                    let dx = face.centre[0] - centres[up][0];
+                    let dy = face.centre[1] - centres[up][1];
+                    let du = ws.limiter_u[up] * (ws.grad_u[up][0] * dx + ws.grad_u[up][1] * dy);
+                    let dv = ws.limiter_v[up] * (ws.grad_v[up][0] * dx + ws.grad_v[up][1] * dy);
+                    ws.rhs_u[cell] += sign * flux * du;
+                    ws.rhs_v[cell] += sign * flux * dv;
+                }
             }
             None => {
                 let patch = face.patch.unwrap_or(0);
@@ -386,12 +438,34 @@ pub(crate) fn assemble_momentum(
                 ws.rhs_u[owner] -= p_f * face.sf[0];
                 ws.rhs_v[owner] -= p_f * face.sf[1];
                 let diag_o = ws.mom_matrix.diag_pos(owner);
+                // Convective flux for momentum: relative flux in the
+                // rotating zone; exactly zero on a rotating wall
+                // (impermeable solid, F_r,w = 0) even though the
+                // continuity flux there is the absolute swept flux
+                // F_abs,w = rho (omega x r_w) . S_w.
+                let mrf = config.mrf.as_ref();
+                let rotating_wall = matches!(bc, BoundaryCondition::RotatingWall { .. })
+                    || mrf.map(|m| m.patch_rotates(patch)).unwrap_or(false);
+                let f_conv = if rotating_wall {
+                    0.0
+                } else {
+                    relative_flux(
+                        mrf,
+                        mrf.map(|m| m.cell_rotates(owner)).unwrap_or(false),
+                        config.density,
+                        face.centre,
+                        face.sf,
+                        f,
+                    )
+                };
                 match bc {
-                    BoundaryCondition::Wall { .. } | BoundaryCondition::Inlet { .. } => {
+                    BoundaryCondition::Wall { .. }
+                    | BoundaryCondition::RotatingWall { .. }
+                    | BoundaryCondition::Inlet { .. } => {
                         let ub = boundary_velocity(mesh, config, fi).unwrap_or([0.0, 0.0]);
-                        // Known convective flux.
-                        ws.rhs_u[owner] -= f * ub[0];
-                        ws.rhs_v[owner] -= f * ub[1];
+                        // Known convective flux (relative flux under MRF).
+                        ws.rhs_u[owner] -= f_conv * ub[0];
+                        ws.rhs_v[owner] -= f_conv * ub[1];
                         // Dirichlet diffusion (wall-normal finite difference
                         // coefficient mu*alpha = mu*area/d_perp on orthogonal
                         // faces) + non-orthogonal correction.
@@ -405,17 +479,17 @@ pub(crate) fn assemble_momentum(
                                 + face.k[1] * ws.grad_v[owner][1]);
                     }
                     BoundaryCondition::PressureOutlet { .. } => {
-                        if f >= 0.0 {
+                        if f_conv >= 0.0 {
                             // Outflow: upwind implicit + deferred correction.
-                            ws.mom_matrix.add_at(diag_o, f);
+                            ws.mom_matrix.add_at(diag_o, f_conv);
                             let dx = face.centre[0] - centres[owner][0];
                             let dy = face.centre[1] - centres[owner][1];
                             let du = ws.limiter_u[owner]
                                 * (ws.grad_u[owner][0] * dx + ws.grad_u[owner][1] * dy);
                             let dv = ws.limiter_v[owner]
                                 * (ws.grad_v[owner][0] * dx + ws.grad_v[owner][1] * dy);
-                            ws.rhs_u[owner] -= f * du;
-                            ws.rhs_v[owner] -= f * dv;
+                            ws.rhs_u[owner] -= f_conv * du;
+                            ws.rhs_v[owner] -= f_conv * dv;
                         }
                         // Backflow (f < 0): inletOutlet sets the inflow
                         // velocity to zero, so the known convective term
@@ -428,6 +502,22 @@ pub(crate) fn assemble_momentum(
                         // Zero flux, zero normal gradient: nothing to add.
                     }
                 }
+            }
+        }
+    }
+    // MRF Coriolis source -rho (omega x u) V_P in rotating-zone cells
+    // (explicit in the outer iteration; no centrifugal source term).
+    if let Some(mrf) = &config.mrf {
+        for i in 0..mesh.n_cells() {
+            if mrf.cell_rotates(i) {
+                let source = coriolis_source(
+                    mrf.omega,
+                    config.density,
+                    [u[i], v[i]],
+                    mesh.cell_volumes()[i],
+                );
+                ws.rhs_u[i] += source[0];
+                ws.rhs_v[i] += source[1];
             }
         }
     }
@@ -516,7 +606,12 @@ pub(crate) fn rhie_chow_flux(
             None => {
                 let patch = face.patch.unwrap_or(0);
                 match mesh.patches()[patch].bc {
-                    BoundaryCondition::Wall { .. } | BoundaryCondition::Inlet { .. } => {
+                    BoundaryCondition::Wall { .. }
+                    | BoundaryCondition::RotatingWall { .. }
+                    | BoundaryCondition::Inlet { .. } => {
+                        // Absolute flux. On a rotating wall this is the
+                        // swept flux F_abs,w = rho (omega x r_w) . S_w
+                        // (zero only when the wall is circular).
                         let ub = boundary_velocity(mesh, config, fi).unwrap_or([0.0, 0.0]);
                         face_flux[fi] = rho * (ub[0] * face.sf[0] + ub[1] * face.sf[1]);
                     }
@@ -655,6 +750,9 @@ pub fn solve_steady(
     control: &SolveControl,
 ) -> CoreResult<SteadyResult> {
     config.validate()?;
+    if let Some(mrf) = &config.mrf {
+        mrf.validate(mesh)?;
+    }
     let n = mesh.n_cells();
     let mut ws = Workspace::new(mesh)?;
     let mut u = vec![config.initial_velocity[0]; n];
@@ -740,7 +838,7 @@ pub fn solve_steady(
             &mut ws.limiter_v,
         );
 
-        assemble_momentum(mesh, config, &mut ws, &p, &face_flux);
+        assemble_momentum(mesh, config, &mut ws, &p, &face_flux, &u, &v);
 
         // --- Residuals (mesh-refinement-independent normalisation) ---
         cell_imbalance(mesh, &face_flux, &mut ws.imbalance);

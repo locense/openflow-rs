@@ -295,7 +295,7 @@ impl CaseRecord {
             let reference_velocity = self.definition.effective_reference_velocity();
             let mut wall_forces = serde_json::Map::new();
             for patch in mesh.patches() {
-                if matches!(patch.bc, BoundaryCondition::Wall { .. }) {
+                if patch.bc.is_wall() {
                     if let Ok(force) = wall_force(
                         mesh,
                         &patch.name,
@@ -389,6 +389,7 @@ pub fn bc_kind_name(bc: &BoundaryCondition) -> &'static str {
         BoundaryCondition::Inlet { .. } => "inlet",
         BoundaryCondition::PressureOutlet { .. } => "pressure_outlet",
         BoundaryCondition::Symmetry => "symmetry",
+        BoundaryCondition::RotatingWall { .. } => "rotating_wall",
     }
 }
 

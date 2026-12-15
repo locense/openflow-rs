@@ -8,7 +8,7 @@
 //!   reused for wall shear.
 //! - `wall_torque` about a centre is provided now with the cylindrical
 //!   curvature correction `-mu * omega` hook for rotating walls; its
-//!   Taylor-Couette validation lands in Phase 5 (MRF).
+//!   Taylor-Couette validated in Phase 5 (MRF).
 
 use crate::error::{CoreError, CoreResult};
 use crate::mesh::{BoundaryCondition, UnstructuredMesh};
@@ -82,14 +82,11 @@ pub fn wall_force(
     let patch = mesh.patch_index(patch_name).ok_or_else(|| {
         CoreError::Numerical(format!("wall_force: no patch named `{patch_name}`"))
     })?;
-    let wall_velocity = match mesh.patches()[patch].bc {
-        BoundaryCondition::Wall { velocity } => velocity,
-        _ => {
-            return Err(CoreError::Numerical(format!(
-                "wall_force: patch `{patch_name}` is not a wall"
-            )))
-        }
-    };
+    if !mesh.patches()[patch].bc.is_wall() {
+        return Err(CoreError::Numerical(format!(
+            "wall_force: patch `{patch_name}` is not a wall"
+        )));
+    }
     let mut out = WallForce::default();
     for &fi in mesh.patch_faces(patch) {
         let face = &mesh.faces()[fi];
@@ -97,7 +94,12 @@ pub fn wall_force(
         // Pressure acts on the wall along +Sf (outward from the fluid).
         out.pressure_force[0] += p[owner] * face.sf[0];
         out.pressure_force[1] += p[owner] * face.sf[1];
-        let tau = wall_shear_stress(
+        // Per-face wall velocity (omega x r_w on rotating walls).
+        let wall_velocity = mesh.patches()[patch]
+            .bc
+            .velocity_at(face.centre)
+            .unwrap_or([0.0, 0.0]);
+        let mut tau = wall_shear_stress(
             viscosity,
             [u[owner], v[owner]],
             wall_velocity,
@@ -106,6 +108,17 @@ pub fn wall_force(
             face.sf,
             face.area,
         );
+        if let BoundaryCondition::RotatingWall { centre, omega } = mesh.patches()[patch].bc {
+            // Cylindrical curvature correction -mu*omega along the CCW
+            // tangent (same correction as wall_torque, so force and
+            // torque stay consistent).
+            let r = [face.centre[0] - centre[0], face.centre[1] - centre[1]];
+            let r_norm = (r[0] * r[0] + r[1] * r[1]).sqrt();
+            if r_norm > 0.0 {
+                tau[0] -= viscosity * omega * (-r[1] / r_norm);
+                tau[1] -= viscosity * omega * (r[0] / r_norm);
+            }
+        }
         out.viscous_force[0] += tau[0] * face.area;
         out.viscous_force[1] += tau[1] * face.area;
     }
@@ -133,8 +146,8 @@ pub struct WallRotation {
 /// correction `-mu * omega` is applied to the tangential shear:
 /// `r d(u_theta/r)/dr = du_theta/dr - u_theta/r`, so omitting it overstates
 /// the shear by `mu * omega` (about 35% torque error in Taylor-Couette).
-/// Full MRF validation is Phase 5; the interface is fixed here so it cannot
-/// be blocked later.
+/// Validated in Phase 5 against Taylor-Couette analytic torque
+/// (single-domain and dual-zone MRF).
 pub fn wall_torque(
     mesh: &UnstructuredMesh,
     patch_name: &str,
@@ -144,18 +157,26 @@ pub fn wall_torque(
     viscosity: f64,
     rotation: WallRotation,
 ) -> CoreResult<f64> {
-    let centre = rotation.centre;
-    let omega = rotation.omega;
     let patch = mesh.patch_index(patch_name).ok_or_else(|| {
         CoreError::Numerical(format!("wall_torque: no patch named `{patch_name}`"))
     })?;
+    if !mesh.patches()[patch].bc.is_wall() {
+        return Err(CoreError::Numerical(format!(
+            "wall_torque: patch `{patch_name}` is not a wall"
+        )));
+    }
+    // A RotatingWall patch carries its own rotation; an explicit non-zero
+    // `rotation.omega` overrides it (legacy plain-Wall usage).
+    let (centre, omega) = match mesh.patches()[patch].bc {
+        BoundaryCondition::RotatingWall {
+            centre: bc_centre,
+            omega: bc_omega,
+        } if rotation.omega == 0.0 => (bc_centre, bc_omega),
+        _ => (rotation.centre, rotation.omega),
+    };
     let wall_velocity = match mesh.patches()[patch].bc {
         BoundaryCondition::Wall { velocity } => velocity,
-        _ => {
-            return Err(CoreError::Numerical(format!(
-                "wall_torque: patch `{patch_name}` is not a wall"
-            )))
-        }
+        _ => [0.0, 0.0],
     };
     let mut torque = 0.0;
     for &fi in mesh.patch_faces(patch) {

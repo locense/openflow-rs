@@ -44,6 +44,12 @@ pub struct MrfSettings {
     pub omega: f64,
     /// Rotation centre `[x, y]`.
     pub centre: [f64; 2],
+    /// Wall patches rigidly rotating with the zone (e.g. impeller
+    /// `"blades"`): per-face velocity `omega x r_w`, absolute swept
+    /// continuity flux `rho (omega x r_w) . S_w`, zero relative
+    /// convective flux.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotating_wall_patches: Vec<String>,
 }
 
 impl Default for MrfSettings {
@@ -52,6 +58,7 @@ impl Default for MrfSettings {
             zone_name: String::new(),
             omega: 0.0,
             centre: [0.0, 0.0],
+            rotating_wall_patches: Vec::new(),
         }
     }
 }
@@ -69,6 +76,9 @@ pub enum BoundaryKind {
     PressureOutlet,
     /// Symmetry plane.
     Symmetry,
+    /// Rigidly rotating wall (`u_w = omega x (x - centre)`, using the
+    /// assignment's `omega`/`centre` fields).
+    RotatingWall,
 }
 
 /// Spatial profile of an inlet patch velocity.
@@ -95,6 +105,14 @@ pub enum InletProfileKind {
         /// Upper wall coordinate.
         x_max: f64,
     },
+    /// Radial/tangential profile about `centre` (circular eye inlet of a
+    /// centrifugal impeller): the patch velocity is interpreted as
+    /// `[u_r, u_theta]` (radial component negative for inflow), so
+    /// `u(x) = u_r e_r + u_theta e_theta`.
+    Radial {
+        /// Centre of the circular inlet `[x, y]`.
+        centre: [f64; 2],
+    },
 }
 
 /// Boundary condition assignment for one named mesh patch (Gmsh physical
@@ -113,6 +131,12 @@ pub struct BoundaryPatchDefinition {
     pub pressure: f64,
     /// Inlet spatial profile (inlet only).
     pub profile: InletProfileKind,
+    /// Angular velocity [rad/s] (rotating wall only).
+    #[serde(default)]
+    pub omega: f64,
+    /// Rotation centre `[x, y]` (rotating wall only).
+    #[serde(default)]
+    pub centre: [f64; 2],
 }
 
 impl Default for BoundaryPatchDefinition {
@@ -123,6 +147,8 @@ impl Default for BoundaryPatchDefinition {
             velocity: [0.0, 0.0],
             pressure: 0.0,
             profile: InletProfileKind::Uniform,
+            omega: 0.0,
+            centre: [0.0, 0.0],
         }
     }
 }
@@ -131,6 +157,19 @@ impl BoundaryPatchDefinition {
     /// Velocity prescribed at a point on this patch (wall velocity, or the
     /// inlet profile evaluated at the point).
     pub fn velocity_at(&self, point: [f64; 2]) -> [f64; 2] {
+        if let InletProfileKind::Radial { centre } = self.profile {
+            let r = [point[0] - centre[0], point[1] - centre[1]];
+            let norm = (r[0] * r[0] + r[1] * r[1]).sqrt();
+            if norm <= 0.0 {
+                return [0.0, 0.0];
+            }
+            let e_r = [r[0] / norm, r[1] / norm];
+            let e_t = [-e_r[1], e_r[0]];
+            return [
+                self.velocity[0] * e_r[0] + self.velocity[1] * e_t[0],
+                self.velocity[0] * e_r[1] + self.velocity[1] * e_t[1],
+            ];
+        }
         let factor = match self.profile {
             InletProfileKind::Uniform => 1.0,
             InletProfileKind::ParabolicY { y_min, y_max } => {
@@ -139,6 +178,7 @@ impl BoundaryPatchDefinition {
             InletProfileKind::ParabolicX { x_min, x_max } => {
                 parabolic_factor(point[0], x_min, x_max)
             }
+            InletProfileKind::Radial { .. } => 1.0,
         };
         [self.velocity[0] * factor, self.velocity[1] * factor]
     }
@@ -421,11 +461,24 @@ impl CaseDefinition {
                     format!("patch `{}` has non-finite velocity/pressure", b.name),
                 ));
             }
+            if !b.omega.is_finite() || !b.centre.iter().all(|v| v.is_finite()) {
+                return Err(CoreError::invalid_case(
+                    "boundaries",
+                    format!("patch `{}` has non-finite omega/centre", b.name),
+                ));
+            }
             let range = match b.profile {
-                InletProfileKind::Uniform => None,
+                InletProfileKind::Uniform | InletProfileKind::Radial { .. } => None,
                 InletProfileKind::ParabolicY { y_min, y_max } => Some((y_min, y_max)),
                 InletProfileKind::ParabolicX { x_min, x_max } => Some((x_min, x_max)),
             };
+            if matches!(b.profile, InletProfileKind::Radial { .. }) && b.kind != BoundaryKind::Inlet
+            {
+                return Err(CoreError::invalid_case(
+                    "boundaries.profile",
+                    format!("patch `{}`: radial profile is inlet-only", b.name),
+                ));
+            }
             if let Some((lo, hi)) = range {
                 if !(lo.is_finite() && hi.is_finite() && hi > lo) {
                     return Err(CoreError::invalid_case(
@@ -454,6 +507,14 @@ impl CaseDefinition {
                     "mrf",
                     "omega and centre must be finite",
                 ));
+            }
+            for (i, name) in mrf.rotating_wall_patches.iter().enumerate() {
+                if name.trim().is_empty() || mrf.rotating_wall_patches[..i].contains(name) {
+                    return Err(CoreError::invalid_case(
+                        "mrf.rotating_wall_patches",
+                        "names must be non-empty and unique",
+                    ));
+                }
             }
         }
         Ok(())
@@ -517,6 +578,21 @@ mod tests {
             .sum::<f64>()
             / n as f64;
         assert!((mean - 2.0).abs() < 1.0e-6, "mean {mean}");
+    }
+
+    #[test]
+    fn radial_inlet_profile_points_inward_everywhere() {
+        let patch = BoundaryPatchDefinition {
+            name: "inlet".to_owned(),
+            kind: BoundaryKind::Inlet,
+            velocity: [-2.0, 0.5],
+            profile: InletProfileKind::Radial { centre: [0.0, 0.0] },
+            ..BoundaryPatchDefinition::default()
+        };
+        // East point: u = -2 e_r + 0.5 e_theta = (-2, 0.5).
+        assert_eq!(patch.velocity_at([1.0, 0.0]), [-2.0, 0.5]);
+        // North point: e_r=(0,1), e_theta=(-1,0) -> (-0.5, -2).
+        assert_eq!(patch.velocity_at([0.0, 1.0]), [-0.5, -2.0]);
     }
 
     #[test]

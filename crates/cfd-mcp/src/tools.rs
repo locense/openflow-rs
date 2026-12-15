@@ -1,17 +1,16 @@
 //! The MCP tool surface: 13 tools on the rmcp stdio server.
 //!
-//! Steady tools (Phase 3) and transient PIMPLE (Phase 4: BDF1/BDF2,
-//! force history, snapshots/PVD, force-history + animation renders) are
-//! fully implemented. MRF fields are accepted in case definitions, but
-//! solving them returns a structured `not_implemented` error naming
-//! Phase 5 — never a faked result. All tool outputs are structured
+//! Steady tools (Phase 3), transient PIMPLE (Phase 4: BDF1/BDF2,
+//! force history, snapshots/PVD, force-history + animation renders) and
+//! MRF rotating-zone cases (Phase 5: multi-region zones, absolute-velocity
+//! MRF, impeller template, wall torque) are fully implemented. All tool
+//! outputs are structured
 //! JSON; errors carry `{error, message, ...}` data
 //! (see [`McpError::to_json`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cfd_core::mesh::BoundaryCondition;
 use cfd_core::postprocess::{wall_force, wall_torque, WallRotation};
 use cfd_core::{
     BoundaryKind, BoundaryPatchDefinition, CaseDefinition, InletProfileKind, MrfSettings,
@@ -142,8 +141,10 @@ fn ok(value: Value) -> ToolResult {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ProfileParams {
-    /// uniform / parabolic_y / parabolic_x.
+    /// uniform / parabolic_y / parabolic_x / radial.
     pub kind: Option<String>,
+    /// Centre [x, y] (radial profile).
+    pub centre: Option<[f64; 2]>,
     /// Lower bound (parabolic profiles).
     pub y_min: Option<f64>,
     /// Upper bound (parabolic_y).
@@ -159,7 +160,8 @@ pub struct ProfileParams {
 pub struct BoundaryParams {
     /// Patch (physical curve) name in the mesh.
     pub name: String,
-    /// wall / inlet / pressure_outlet / symmetry (default wall).
+    /// wall / inlet / pressure_outlet / symmetry / rotating_wall
+    /// (default wall).
     #[serde(default)]
     pub kind: Option<String>,
     /// Wall velocity or inlet mean velocity [u, v].
@@ -171,9 +173,15 @@ pub struct BoundaryParams {
     /// Inlet spatial profile (inlet only).
     #[serde(default)]
     pub profile: Option<ProfileParams>,
+    /// Angular velocity [rad/s] (rotating_wall only).
+    #[serde(default)]
+    pub omega: Option<f64>,
+    /// Rotation centre [x, y] (rotating_wall only).
+    #[serde(default)]
+    pub centre: Option<[f64; 2]>,
 }
 
-/// MRF rotating-zone parameters (solve lands in Phase 5).
+/// MRF rotating-zone parameters (Phase 5 absolute-velocity MRF).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct MrfParams {
     /// Name of the rotating cell zone.
@@ -183,6 +191,9 @@ pub struct MrfParams {
     /// Rotation centre [x, y].
     #[serde(default)]
     pub centre: Option<[f64; 2]>,
+    /// Wall patches rigidly rotating with the zone (e.g. ["blades"]).
+    #[serde(default)]
+    pub rotating_wall_patches: Option<Vec<String>>,
 }
 
 /// Case definition parameters. Every field is optional and falls back to
@@ -228,7 +239,7 @@ pub struct CaseParams {
     pub force_patch: Option<String>,
     /// Initial velocity [u, v] (default inlet velocity).
     pub initial_velocity: Option<[f64; 2]>,
-    /// MRF rotating-zone settings (solve in Phase 5).
+    /// MRF rotating-zone settings (Phase 5).
     pub mrf: Option<MrfParams>,
     /// Per-patch boundary assignments (empty = name-based inference).
     pub boundaries: Option<Vec<BoundaryParams>>,
@@ -315,6 +326,7 @@ impl CaseParams {
                 zone_name: mrf.zone_name,
                 omega: mrf.omega,
                 centre: mrf.centre.unwrap_or([0.0, 0.0]),
+                rotating_wall_patches: mrf.rotating_wall_patches.unwrap_or_default(),
             });
         }
         if let Some(boundaries) = self.boundaries {
@@ -325,9 +337,10 @@ impl CaseParams {
                     "inlet" => BoundaryKind::Inlet,
                     "pressure_outlet" => BoundaryKind::PressureOutlet,
                     "symmetry" => BoundaryKind::Symmetry,
+                    "rotating_wall" => BoundaryKind::RotatingWall,
                     other => {
                         return Err(McpError::InvalidConfig(format!(
-                            "boundary kind must be wall|inlet|pressure_outlet|symmetry, got `{other}`"
+                            "boundary kind must be wall|inlet|pressure_outlet|symmetry|rotating_wall, got `{other}`"
                         )));
                     }
                 };
@@ -359,9 +372,12 @@ impl CaseParams {
                                 )
                             })?,
                         },
+                        "radial" => InletProfileKind::Radial {
+                            centre: profile.centre.unwrap_or([0.0, 0.0]),
+                        },
                         other => {
                             return Err(McpError::InvalidConfig(format!(
-                                "profile kind must be uniform|parabolic_y|parabolic_x, got `{other}`"
+                                "profile kind must be uniform|parabolic_y|parabolic_x|radial, got `{other}`"
                             )));
                         }
                     },
@@ -372,6 +388,8 @@ impl CaseParams {
                     velocity: boundary.velocity.unwrap_or([0.0, 0.0]),
                     pressure: boundary.pressure.unwrap_or(0.0),
                     profile,
+                    omega: boundary.omega.unwrap_or(0.0),
+                    centre: boundary.centre.unwrap_or([0.0, 0.0]),
                 });
             }
             case.boundaries = converted;
@@ -764,7 +782,7 @@ impl OpenFlowMcp {
         let reference_velocity = record.definition.effective_reference_velocity();
         let mut patches = serde_json::Map::new();
         for patch in mesh.patches() {
-            if !matches!(patch.bc, BoundaryCondition::Wall { .. }) {
+            if !patch.bc.is_wall() {
                 continue;
             }
             if let Some(wanted) = &params.patch {
@@ -846,7 +864,12 @@ impl OpenFlowMcp {
     ) -> ToolResult {
         let record = self.case_record(&params.case_id).map_err(to_error_data)?;
         let data = record.completed_result().map_err(to_error_data)?;
-        let centre = params.centre.unwrap_or([0.0, 0.0]);
+        // Defaults: explicit params, else the case MRF rotation, else the
+        // patch's own RotatingWall data (handled in wall_torque).
+        let centre = params
+            .centre
+            .or_else(|| record.definition.mrf.as_ref().map(|m| m.centre))
+            .unwrap_or([0.0, 0.0]);
         let omega = params.omega.unwrap_or(0.0);
         let multiplier = params.symmetry_multiplier.unwrap_or(1.0);
         let torque = wall_torque(
@@ -1084,8 +1107,8 @@ impl OpenFlowMcp {
 
 #[tool_handler(
     name = "openflow-rs",
-    version = "0.6.0",
-    instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/sample_line/render_case_result. Steady and transient PIMPLE (Phase 4) implemented; MRF (Phase 5) definitions are accepted but solving returns structured not_implemented errors."
+    version = "0.7.0",
+    instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/query_wall_torque/sample_line/render_case_result. Steady, transient PIMPLE (Phase 4) and MRF rotating-zone (Phase 5, incl. impeller) implemented."
 )]
 impl ServerHandler for OpenFlowMcp {
     fn get_info(&self) -> ServerConfig {
@@ -1097,9 +1120,8 @@ impl ServerHandler for OpenFlowMcp {
             .with_instructions(
                 "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> \
                  start_simulation (async, progress/cancel) -> query_wall_forces / \
-                 sample_line / render_case_result. Steady and transient PIMPLE \
-                 (Phase 4) implemented; MRF (Phase 5) solving returns structured \
-                 not_implemented errors.",
+                 query_wall_torque / sample_line / render_case_result. Steady, \
+                 transient PIMPLE (Phase 4) and MRF (Phase 5) implemented.",
             )
     }
 }

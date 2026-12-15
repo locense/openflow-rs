@@ -1,7 +1,7 @@
 # openflow-rs
 
 开源 2D 有限体积法（FVM）流体仿真软件：**纯 Rust 数值内核 + Fluent 级工程验证 +
-SolidCraft 式 AI 闭环 MCP 控制架构**。目标收官版本 v0.7.0（含稳态/瞬态求解器、
+SolidCraft 式 AI 闭环 MCP 控制架构**。**v0.7.0 已收官**（Phase 0–5 全部量化验收通过：稳态/瞬态求解器、
 卡门涡街动画、旋转机械 MRF 离心叶轮与完整 MCP 工具链）。
 
 ## 架构（四 Crate，职责边界严禁越界）
@@ -41,6 +41,7 @@ cargo build --release -p cfd-mcp              # MCP 服务端 binary
 .venv/bin/python scripts/validate_phase4.py   # Phase 4 瞬态验收（Couette 阶数 + 卡门 t*=150 + MCP E2E，约 29 分钟）
 cargo run --release -p cfd-cli -- solve validation/phase4/karman_re100.toml \
     --output-dir /tmp/karman-out   # 瞬态 PIMPLE：snapshots/ + result.pvd + force_history.json
+.venv/bin/python scripts/validate_phase5.py   # Phase 5 MRF 验收（Couette 双区扭矩 + 4/6 叶片叶轮 + MCP E2E，约 80 s 不含构建）
 ```
 
 MCP 服务端配置（环境变量）：`OPENFLOW_CASES_DIR`（算例根目录，默认
@@ -276,4 +277,103 @@ PVD 1,169 B/11 快照且引用 `snapshots/step_0100.vtu`；stdout 30 行
 工程门禁：`cargo fmt --check`、`cargo clippy --workspace --all-targets
 -- -D warnings`、`cargo test --workspace`（74 个测试，含 BDF 系数、
 Choi delta、PVD 结构、力时程/CFL/快照/取消等新增测试）全绿。
-MRF 仍为 Phase 5 结构化 `not_implemented`。
+（MRF 于 Phase 5 落地，见下。）
+
+**Phase 5 已验收（`v0.7.0`，2026-12-15，收官）**：旋转机械 MRF 与
+2D 离心叶轮落地：
+
+- 多区域 `cell_zones`：Gmsh `.msh` 4.1 的 2D Physical Surface 映射为
+  共节点多区域（`UnstructuredMesh` 内置 zone 分区），校验全覆盖且无
+  重叠（surface entity 属多个 physical surface、重复单元、physical
+  surface 存在但有单元未覆盖均结构化报错；无 physical surface 的旧
+  单区域网格兼容为单一 `fluid` 区）；`inspect_mesh` 返回 zones。
+  `CaseDefinition`/CLI/MCP 共用 MRF 配置（`[mrf] zone_name/omega/centre/
+  rotating_wall_patches`，默认值一致）。
+- 绝对速度 MRF（Fluent/OpenFOAM 公式，变量全程绝对速度 `u`，动静交界面
+  天然连续）：旋转区对流通量用相对通量 `F_r = rho (u - omega x r)·S_f`
+  （逐侧组装，圆形交界面上与绝对通量自动一致），动量仅加科氏力源项
+  `-rho (omega x u) V_P`（无额外离心力源项）；连续性/压力修正始终用
+  绝对通量。非圆形旋转壁面红线：连续性用真实绝对扫掠通量
+  `F_abs,w = rho (omega x r_w)·S_w`（绝不硬编码 0），动量对流相对通量
+  `F_r,w = 0`；圆形壁面自动退化为 0（均有单元测试）。新增
+  `RotatingWall` 边界（逐面 `u_w = omega x r_w`）与径向入流剖面
+  （叶轮眼圈入口，`velocity = [u_r, u_theta]`）。稳态 MRF 完整实现；
+  瞬态+MRF 为冻结转子 PIMPLE（网格固定于旋转系，复用相对通量+科氏
+  源项，有冒烟测试）。
+- `wall_torque` 定量正确：旋转壁剪切含圆柱曲率修正 `-mu*omega`
+  （`r d(u_theta/r)/dr = du_theta/dr - u_theta/r`），`wall_force` 对
+  旋转壁同修正以保持力/扭矩一致；`query_wall_torque` 入 MCP（默认
+  中心取 case MRF 中心、omega 取 patch 自身旋转），叶轮 E2E 实测调用。
+- `impeller` 模板完善：4/6 叶片可选（`blades`），旋转区/静止区双
+  Physical Surface（`rotor`/`stator`，OCC fragment 共节点交界面），
+  叶片为旋转壁面 patch `blades`，hub 眼圈入口 `inlet`、外缘出口
+  `outlet`；参数 `inner_radius/blade_tip_radius/rotor_radius/
+  outer_radius/blade_thickness/surface_size` 可调。
+
+量化验收（`scripts/validate_phase5.py` 可复现，明细见
+[`validation/phase5.json`](validation/phase5.json)，图
+`figures/phase5_couette.png`、`figures/phase5_impeller.png`）：
+
+Taylor-Couette（`R1=1, R2=2, omega=1, mu=0.01, rho=1`，极坐标
+40×128=5,120 Quad4，残差 <1e-7；解析内壁扭矩
+`-8*pi*mu/3 = -0.16755`，解析剖面 `u_theta = -r/3 + 4/(3r)`）：
+
+| 量 | 单域（内壁旋转） | 双区域 MRF（内区旋转/外区静止，交界面 r=1.5） | 门禁 |
+|---|---|---|---|
+| 内壁扭矩（流体作用于壁面） | -0.16850（解析误差 0.57%） | -0.16858（解析误差 0.61%） | 双区 vs 单域差 <2.5%：实测 **0.046%** |
+| 外壁扭矩 | +0.16740 | +0.16739 | — |
+| `u_theta(r)` 剖面最大误差 | 1.20e-3 | 1.22e-3 | — |
+| 交界面剖面跳跃 | — | 最大超额跳跃 **1.67e-5**（扣除解析径向变化后） | 无阶跃 |
+
+2D 离心叶轮（径向直叶片，厚 0.03，眼圈半径 0.35、叶尖 0.80、
+MRF 交界面 0.85、外缘 1.0；`rho=1, mu=0.01, omega=2`，
+`Re_omega = rho*omega*R_tip^2/mu = 128`；眼圈径向入流
+`u_r=+0.25, u_theta=0`，外缘压力出口 `p=0`；网格由真实 MCP
+`generate_mesh(impeller)` 生成，surface_size=0.022，残差 <1e-6。
+口径：`Δp_total` 为进出口质量加权总压（`p+rho|u|^2/2`）之差，
+`Tz` 为叶片作用于流体的扭矩（`=-wall_torque` 流体作用于叶片，
+含 `-mu*omega` 修正），`P = omega*Tz`，`η = Q*Δp_total/P`）：
+
+| 量 | 6 叶片（主验证） | 4 叶片（趋势） |
+|---|---|---|
+| 网格 / zones | 8,883 Tri3（rotor 6,081 / stator 2,802） | 8,807 Tri3（rotor 5,995 / stator 2,812） |
+| 迭代 / 残差 | 2,637 / 9.9e-7 | 1,418 / 9.9e-7 |
+| 流量 Q（入=出） | 0.5046 | 0.5196 |
+| 质量相对不平衡 | 4.9e-9 | 6.0e-9 |
+| 总压入口 / 出口 | -1.217 / +0.861 | -0.620 / +0.764 |
+| `Δp_total` | **2.078** | 1.384 |
+| `Tz`（叶片→流体）/ 轴功率 P | 1.024 / 2.048 | 0.878 / 1.757 |
+| 效率 `η` | **0.512** | 0.409 |
+| 叶片压力面 / 吸力面平均静压 | -0.556 / -1.206（压>吸 ✓） | +0.140 / -0.723（压>吸 ✓） |
+| 出口回流面占比 | 0.30 | 0.62 |
+
+趋势正确：6 叶片总压升与效率均高于 4 叶片。出口回流面占比如实
+报告：定子环区短（0.85→1.0）且无蜗壳，尾迹扇区在均匀压力出口上
+出现局部回流，`inletOutlet` 稳定化保证求解稳定与质量守恒
+（相对不平衡 ~1e-8）。
+
+叶轮 MRF MCP E2E（真实 stdio JSON-RPC，粗网格 2,064 Tri3，
+rotor 1,439 / stator 625）：generate_mesh(impeller) → inspect_mesh
+（zones 齐备）→ create MRF case → start（29 条进度通知，1.7 s
+完成）→ query_wall_torque（流体作用于叶片扭矩 -0.9712 <0，符号
+合理）→ query_wall_forces → render velocity PNG 134,182 B →
+export VTU 340,798 B；stdout 44 行逐行断言合法 JSON-RPC；
+server version 0.7.0。
+
+工程门禁：`cargo fmt --check`、`cargo clippy --workspace
+--all-targets -- -D warnings`、`cargo test --workspace` 全绿
+（83 个测试；新增 zone 校验、相对通量/科氏源项、
+扫掠通量、双区 Couette 扭矩、瞬态 MRF 等测试）。
+
+## 已知限制（v0.7.0）
+
+- 2D、层流、不可压、单相；无湍流模型、无空化、无 3D/轴向效应
+  （叶轮眼圈入流以 2D 径向入流等效，无轮盖摩擦）。
+- MRF 为单旋转区 + 共节点交界面（无滑移网格/非协调插值）；
+  瞬态+MRF 为冻结转子（旋转系固定网格），非真实转子扫掠。
+- 叶轮为径向直叶片 + 环形定子（无蜗壳/导叶）；均匀压力出口在
+  尾迹扇区有局部回流（见上表），效率为该 2D 模型口径下的数值，
+  不与真实泵效率直接对比。
+- Gmsh 输入仅 `.msh` 4.1 ASCII（Tri3/Quad4/Line2）；二进制网格
+  结构化报错。单 distinct 入口剖面（多入口不同剖面结构化报错）。
+- 结构化方腔求解器仅作内部回归基准，工程特性只在非结构化路径。

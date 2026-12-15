@@ -10,8 +10,9 @@
 //! expansion, Phase 2 geometry), `cylinder` (mirror half-domain by
 //! default, Phase 2 geometry; `full_domain=true` gives the full domain
 //! y in [-15D, 15D] for transient vortex shedding, Phase 4), `impeller`
-//! (2D centrifugal impeller geometry: hub eye inlet,
-//! outer outlet, radial blades; MRF solve is Phase 5) and `custom_geo`
+//! (2D centrifugal impeller: hub eye inlet, radial blades in a rotating
+//! `rotor` zone, stationary `stator` annulus to the outer outlet —
+//! co-node MRF interface, Phase 5) and `custom_geo`
 //! (user-supplied Gmsh `.geo` script text or path).
 
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ pub enum MeshTemplate {
     /// Cylinder in cross-flow (mirror half-domain, or full domain with
     /// `full_domain=true`).
     Cylinder,
-    /// 2D centrifugal impeller geometry (MRF solve in Phase 5).
+    /// 2D centrifugal impeller (rotor/stator MRF zones, Phase 5).
     Impeller,
     /// User-supplied Gmsh `.geo` script.
     CustomGeo,
@@ -104,6 +105,11 @@ pub struct MeshParameters {
     pub outer_radius: Option<f64>,
     /// Blade thickness (impeller template, default 0.03).
     pub blade_thickness: Option<f64>,
+    /// Blade tip radius (impeller template, default 0.80).
+    pub blade_tip_radius: Option<f64>,
+    /// Rotor/stator MRF interface radius (impeller template, default
+    /// 0.85; must exceed the blade tip radius).
+    pub rotor_radius: Option<f64>,
     /// Gmsh `.geo` script text (custom_geo template).
     pub geo_script: Option<String>,
     /// Path to an existing `.geo` file (custom_geo template).
@@ -440,28 +446,51 @@ def cylinder():
 
 
 def impeller():
+    # 2D centrifugal impeller, two co-node MRF zones:
+    #   rotor  : annulus inner_radius..rotor_radius with radial blades
+    #            (inner_radius..blade_tip_radius), rotating zone
+    #   stator : annulus rotor_radius..outer_radius, stationary
+    # Patches: inlet (hub eye circle), outlet (outer circle),
+    # blades (rotating wall). The rotor/stator interface circle is an
+    # internal conformal interface (no physical group).
     blades = int(param("blades", 6))
     ri = float(param("inner_radius", 0.35))
     ro = float(param("outer_radius", 1.0))
     thickness = float(param("blade_thickness", 0.03))
-    size = float(param("surface_size", ro / 25.0))
-    if not (0.0 < ri < ro) or blades < 1 or thickness <= 0.0:
+    r_tip = float(param("blade_tip_radius", 0.80))
+    r_int = float(param("rotor_radius", 0.85))
+    size = float(param("surface_size", 0.03))
+    if not (0.0 < ri < r_tip < r_int < ro) or blades < 1 or thickness <= 0.0:
         fail("mesh_generation_failed",
-             "impeller needs 0 < inner_radius < outer_radius, blades >= 1, blade_thickness > 0")
+             "impeller needs 0 < inner_radius < blade_tip_radius < "
+             "rotor_radius < outer_radius, blades >= 1, blade_thickness > 0")
     gmsh.model.add("impeller")
     occ = gmsh.model.occ
-    outer = occ.addDisk(0, 0, 0, ro, ro)
+    rotor_disk = occ.addDisk(0, 0, 0, r_int, r_int)
     hub = occ.addDisk(0, 0, 0, ri, ri)
     blade_surfaces = []
     for i in range(blades):
         blade = occ.addRectangle(
-            ri * 0.98, -thickness / 2.0, 0, ro * 0.92 - ri * 0.98, thickness
+            ri - 0.02, -thickness / 2.0, 0, r_tip - (ri - 0.02), thickness
         )
         occ.rotate([(2, blade)], 0, 0, 0, 0, 0, 1, i * 2.0 * math.pi / blades)
         blade_surfaces.append((2, blade))
-    cut_out, _ = occ.cut([(2, outer)], [(2, hub)] + blade_surfaces)
+    rotor, _ = occ.cut([(2, rotor_disk)], [(2, hub)] + blade_surfaces)
+    stator_disk = occ.addDisk(0, 0, 0, ro, ro)
+    inner = occ.addDisk(0, 0, 0, r_int, r_int)
+    stator, _ = occ.cut([(2, stator_disk)], [(2, inner)])
+    # Conformal (co-node) rotor/stator interface.
+    occ.fragment(rotor, stator)
     occ.synchronize()
-    inlet, outlet, blade_curves = [], [], []
+    rotor_surfaces, stator_surfaces = [], []
+    for dim, tag in gmsh.model.getEntities(2):
+        xmin, ymin, _, xmax, ymax, _ = gmsh.model.getBoundingBox(dim, tag)
+        extent = max(abs(xmin), abs(xmax), abs(ymin), abs(ymax))
+        if extent < 0.5 * (r_int + ro):
+            rotor_surfaces.append(tag)
+        else:
+            stator_surfaces.append(tag)
+    inlet, outlet, blade_curves, interface = [], [], [], []
     for dim, tag in gmsh.model.getEntities(1):
         lo, hi = gmsh.model.getParametrizationBounds(dim, tag)
         pts = [
@@ -475,18 +504,21 @@ def impeller():
             outlet.append(tag)
         elif r_span < 1e-6 and abs(r_mean - ri) < 1e-6:
             inlet.append(tag)
+        elif r_span < 1e-6 and abs(r_mean - r_int) < 1e-6:
+            interface.append(tag)
         else:
             blade_curves.append(tag)
-    if not inlet or not outlet or not blade_curves:
+    if (not inlet or not outlet or not blade_curves or not interface
+            or not rotor_surfaces or not stator_surfaces):
         fail("mesh_generation_failed",
-             "impeller boundary classification failed (inlet/outlet/blades)")
+             "impeller classification failed (inlet/outlet/blades/interface/zones)")
     gmsh.model.addPhysicalGroup(1, inlet, name="inlet")
     gmsh.model.addPhysicalGroup(1, outlet, name="outlet")
     gmsh.model.addPhysicalGroup(1, blade_curves, name="blades")
-    gmsh.model.addPhysicalGroup(2, [tag for _, tag in cut_out], name="fluid")
+    gmsh.model.addPhysicalGroup(2, rotor_surfaces, name="rotor")
+    gmsh.model.addPhysicalGroup(2, stator_surfaces, name="stator")
     gmsh.option.setNumber("Mesh.CharacteristicLengthMin", size * 0.5)
     gmsh.option.setNumber("Mesh.CharacteristicLengthMax", size * 1.25)
-
 
 def custom_geo():
     geo_path = P.get("geo_path")

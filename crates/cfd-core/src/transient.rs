@@ -28,6 +28,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::gradient::{compute_limiter, pressure_boundary_values};
 use crate::linalg::{bicgstab, pcg, PreconditionerKind};
 use crate::mesh::{BoundaryCondition, UnstructuredMesh};
+use crate::mrf::MrfConfig;
 use crate::postprocess::{backflow_diagnostics, wall_force};
 use crate::simple::{
     assemble_momentum, assemble_pressure_correction, boundary_velocity, cell_imbalance,
@@ -145,6 +146,10 @@ pub struct TransientConfig {
     /// Wall patch whose force history is recorded every step. `None`
     /// records the first wall patch (no history when there is none).
     pub force_patch: Option<String>,
+    /// Optional MRF rotating zone (frozen-rotor PIMPLE: the mesh is fixed
+    /// in the rotating frame, absolute velocity is solved, relative
+    /// convective flux + Coriolis source apply as in steady MRF).
+    pub mrf: Option<MrfConfig>,
 }
 
 impl Default for TransientConfig {
@@ -171,6 +176,7 @@ impl Default for TransientConfig {
             end_time: 1.0,
             snapshot_interval: None,
             force_patch: None,
+            mrf: None,
         }
     }
 }
@@ -208,6 +214,15 @@ impl TransientConfig {
         })
     }
 
+    /// Resolve the case MRF settings (if any) against the mesh zones.
+    pub fn attach_mrf(&mut self, mesh: &UnstructuredMesh, case: &CaseDefinition) -> CoreResult<()> {
+        self.mrf = match &case.mrf {
+            Some(settings) => Some(MrfConfig::from_settings(mesh, settings)?),
+            None => None,
+        };
+        Ok(())
+    }
+
     fn steady_view(&self) -> SteadyConfig {
         SteadyConfig {
             density: self.density,
@@ -224,6 +239,7 @@ impl TransientConfig {
             non_orthogonal_correctors: self.non_orthogonal_correctors,
             inlet_profile: self.inlet_profile.clone(),
             initial_velocity: self.initial_velocity,
+            mrf: self.mrf.clone(),
         }
     }
 
@@ -413,6 +429,9 @@ pub fn solve_transient(
     snapshot: Option<&SnapshotCallback>,
 ) -> CoreResult<TransientResult> {
     config.validate()?;
+    if let Some(mrf) = &config.mrf {
+        mrf.validate(mesh)?;
+    }
     let steady = config.steady_view();
     let n = mesh.n_cells();
     let dt = config.time_step;
@@ -433,7 +452,7 @@ pub fn solve_transient(
             let index = mesh.patch_index(name).ok_or_else(|| {
                 CoreError::Numerical(format!("force_patch: no patch named `{name}`"))
             })?;
-            if !matches!(mesh.patches()[index].bc, BoundaryCondition::Wall { .. }) {
+            if !mesh.patches()[index].bc.is_wall() {
                 return Err(CoreError::Numerical(format!(
                     "force_patch: patch `{name}` is not a wall"
                 )));
@@ -443,7 +462,7 @@ pub fn solve_transient(
         None => mesh
             .patches()
             .iter()
-            .find(|patch| matches!(patch.bc, BoundaryCondition::Wall { .. }))
+            .find(|patch| patch.bc.is_wall())
             .map(|patch| patch.name.clone()),
     };
 
@@ -596,7 +615,7 @@ pub fn solve_transient(
                 &mut ws.limiter_v,
             );
 
-            assemble_momentum(mesh, &steady, &mut ws, &p, &face_flux);
+            assemble_momentum(mesh, &steady, &mut ws, &p, &face_flux, &u, &v);
             // BDF time term: diag += a0 rho V / dt,
             // rhs += rho V (b1 u^n - b2 u^{n-1}) / dt.
             for i in 0..n {

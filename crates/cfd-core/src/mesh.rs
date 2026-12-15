@@ -35,6 +35,53 @@ pub enum BoundaryCondition {
     },
     /// Symmetry plane (zero normal flux, zero normal gradient).
     Symmetry,
+    /// Rigidly rotating wall: `u_w = omega x (x - centre)` evaluated per
+    /// face (Phase 5 MRF blades / Taylor-Couette inner cylinder). The
+    /// continuity (absolute swept) flux is `rho (omega x r_w) . S_w` —
+    /// never hardcoded to zero — while the momentum convective flux
+    /// relative to the wall is exactly zero (impermeable solid).
+    RotatingWall {
+        /// Rotation centre `[x, y]`.
+        centre: [f64; 2],
+        /// Angular velocity about z [rad/s].
+        omega: f64,
+    },
+}
+
+impl BoundaryCondition {
+    /// Whether this is a solid wall (fixed/moving or rotating).
+    pub fn is_wall(&self) -> bool {
+        matches!(
+            self,
+            BoundaryCondition::Wall { .. } | BoundaryCondition::RotatingWall { .. }
+        )
+    }
+
+    /// Prescribed velocity at a point on the boundary, when the condition
+    /// is Dirichlet (wall / rotating wall / inlet).
+    pub fn velocity_at(&self, point: [f64; 2]) -> Option<[f64; 2]> {
+        match *self {
+            BoundaryCondition::Wall { velocity } | BoundaryCondition::Inlet { velocity } => {
+                Some(velocity)
+            }
+            BoundaryCondition::RotatingWall { centre, omega } => Some([
+                -omega * (point[1] - centre[1]),
+                omega * (point[0] - centre[0]),
+            ]),
+            BoundaryCondition::PressureOutlet { .. } | BoundaryCondition::Symmetry => None,
+        }
+    }
+}
+
+/// A named set of cells (one Gmsh 2D physical surface). Zones form a
+/// partition of the mesh: every cell belongs to exactly one zone
+/// (full coverage, no overlap — validated at construction).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellZone {
+    /// Zone name (e.g. `"fluid"`, `"rotor"`, `"stator"`).
+    pub name: String,
+    /// Cell indices belonging to this zone.
+    pub cells: Vec<usize>,
 }
 
 /// A named boundary patch.
@@ -106,6 +153,11 @@ pub struct UnstructuredMesh {
     cell_neighbours: Vec<Vec<usize>>,
     /// Boundary face indices per patch.
     patch_faces: Vec<Vec<usize>>,
+    /// Cell zones partitioning the mesh (single `"fluid"` zone for
+    /// single-region meshes).
+    cell_zones: Vec<CellZone>,
+    /// Zone index per cell.
+    cell_zone_of: Vec<usize>,
 }
 
 fn polygon_centroid_area(nodes: &[[f64; 2]], cell: &[usize]) -> ([f64; 2], f64) {
@@ -142,6 +194,79 @@ impl UnstructuredMesh {
         patches: Vec<Patch>,
         boundary_faces: &[(usize, usize, usize)],
     ) -> CoreResult<Self> {
+        let n = cells.len();
+        Self::from_cells_with_zones(
+            nodes,
+            cells,
+            patches,
+            boundary_faces,
+            vec!["fluid".to_owned()],
+            vec![0; n],
+        )
+    }
+
+    /// Like [`UnstructuredMesh::from_cells`], with an explicit cell-zone
+    /// partition: `zone_names` plus one zone index per cell
+    /// (`cell_zone_of`). Validates full coverage (one index per cell),
+    /// no overlap (a cell has exactly one index by construction), unique
+    /// non-empty zone names, and that every zone owns at least one cell.
+    /// This is the constructor the Gmsh reader feeds for multi-region
+    /// (MRF) meshes; single-region meshes keep the default `"fluid"` zone.
+    pub fn from_cells_with_zones(
+        nodes: Vec<[f64; 2]>,
+        cells: Vec<Vec<usize>>,
+        patches: Vec<Patch>,
+        boundary_faces: &[(usize, usize, usize)],
+        zone_names: Vec<String>,
+        cell_zone_of: Vec<usize>,
+    ) -> CoreResult<Self> {
+        if zone_names.is_empty() {
+            return Err(CoreError::Numerical(
+                "mesh must declare at least one cell zone".to_owned(),
+            ));
+        }
+        if cell_zone_of.len() != cells.len() {
+            return Err(CoreError::Numerical(format!(
+                "cell zone coverage incomplete: {} zone assignments for {} cells",
+                cell_zone_of.len(),
+                cells.len()
+            )));
+        }
+        for (i, name) in zone_names.iter().enumerate() {
+            if name.trim().is_empty() {
+                return Err(CoreError::Numerical(
+                    "cell zone name must not be empty".to_owned(),
+                ));
+            }
+            if zone_names[..i].contains(name) {
+                return Err(CoreError::Numerical(format!(
+                    "duplicate cell zone name `{name}`"
+                )));
+            }
+        }
+        let mut cell_zones: Vec<CellZone> = zone_names
+            .into_iter()
+            .map(|name| CellZone {
+                name,
+                cells: Vec::new(),
+            })
+            .collect();
+        for (ci, &zone) in cell_zone_of.iter().enumerate() {
+            let Some(entry) = cell_zones.get_mut(zone) else {
+                return Err(CoreError::Numerical(format!(
+                    "cell {ci} references missing cell zone {zone}"
+                )));
+            };
+            entry.cells.push(ci);
+        }
+        for zone in &cell_zones {
+            if zone.cells.is_empty() {
+                return Err(CoreError::Numerical(format!(
+                    "cell zone `{}` owns no cells",
+                    zone.name
+                )));
+            }
+        }
         if cells.is_empty() {
             return Err(CoreError::Numerical("mesh has no cells".to_owned()));
         }
@@ -327,6 +452,8 @@ impl UnstructuredMesh {
             cell_faces,
             cell_neighbours,
             patch_faces,
+            cell_zones,
+            cell_zone_of,
         })
     }
 
@@ -487,6 +614,21 @@ impl UnstructuredMesh {
     /// Index of the patch with the given name, if present.
     pub fn patch_index(&self, name: &str) -> Option<usize> {
         self.patches.iter().position(|p| p.name == name)
+    }
+
+    /// Cell zones partitioning the mesh.
+    pub fn cell_zones(&self) -> &[CellZone] {
+        &self.cell_zones
+    }
+
+    /// Zone index per cell.
+    pub fn cell_zone_of(&self) -> &[usize] {
+        &self.cell_zone_of
+    }
+
+    /// Index of the cell zone with the given name, if present.
+    pub fn zone_index(&self, name: &str) -> Option<usize> {
+        self.cell_zones.iter().position(|z| z.name == name)
     }
 
     /// Total domain area.
