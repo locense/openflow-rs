@@ -1,0 +1,29 @@
+# Rust build output
+/target/
+**/target/
+
+# Python environment and caches (recreated locally; never committed)
+.venv/
+__pycache__/
+*.py[cod]
+
+# MCP case working directories (case.toml/summary.json are runtime artefacts)
+cases/
+
+# Large transient field sequences; representative figures stay tracked
+**/step_*.vtu
+**/*.pvd
+*.vtu
+!figures/*.vtu
+
+# Local environment / logs
+.env
+*.log
+
+# Editor noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# NOTE: scripts/, validation/ and figures/ are intentionally tracked.

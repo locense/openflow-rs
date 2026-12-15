@@ -1,0 +1,14 @@
+[package]
+name = "cfd-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure numerical kernel for openflow-rs (zero I/O)"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true

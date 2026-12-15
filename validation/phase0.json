@@ -1,0 +1,76 @@
+{
+    "date": "2026-12-15",
+    "deliverables": [
+        "4-crate workspace: cfd-core (zero I/O), cfd-io, cfd-cli, cfd-mcp (config/state/runner/tools/mesh_gen/render)",
+        "Shared CaseDefinition with validated defaults (pressure_inner_tolerance=0.05, steady limiter_k=5.0, transient limiter_k=1.0, default BDF2), TOML/JSON parsing in cfd-io",
+        "SolveControl: Arc<AtomicBool> cancellation token + progress callback in cfd-core",
+        "MCP skeleton: multi-case CaseManager state machine, interpreter resolution OPENFLOW_PYTHON -> .venv/bin/python -> python3, 13-tool catalogue; unimplemented features return structured NotImplemented errors",
+        ".gitignore, .github/workflows/ci.yml (fmt/clippy/test + gmsh/matplotlib import job), README.md"
+    ],
+    "deviations": [
+        "cfd-mcp does not yet depend on cfd-io (unused in Phase 0; added when Phase 3 tools use it) to keep clippy warning-free."
+    ],
+    "environment": {
+        "cargo": "1.100.1 (3acc79c0c 2026-11-05)",
+        "libglu": {
+            "also_installed": "libopengl0 1.7.0-1build1",
+            "ldconfig": "present",
+            "library": "/lib/x86_64-linux-gnu/libGLU.so.1",
+            "note": "Installed with explicit user approval on 2026-12-15; before installation gmsh import failed with missing libGLU.so.1.",
+            "package": "libglu1-mesa 9.0.2-1.1build1"
+        },
+        "os": "Ubuntu 24.04.5 LTS (Noble Numbat), x86_64",
+        "python": {
+            "gmsh": {
+                "import": "ok",
+                "smoke_mesh": {
+                    "elements_2d": 242,
+                    "geometry": "unit square, characteristic length 0.1",
+                    "result": "ok"
+                },
+                "version": "4.15.2"
+            },
+            "interpreter": ".venv/bin/python",
+            "matplotlib": {
+                "import": "ok",
+                "version": "3.11.2"
+            },
+            "resolved_via": "OPENFLOW_PYTHON unset -> .venv/bin/python",
+            "version": "3.12.3"
+        },
+        "rustc": "1.100.1 (20ddd0171 2026-11-25)"
+    },
+    "gates": {
+        "cargo_clippy": {
+            "command": "cargo clippy --workspace --all-targets -- -D warnings",
+            "note": "Initial run passed with 3 manifest warnings (unused workspace dependency cfd-mcp, unused workspace.package.description, unused cfd-io dependency in cfd-mcp); manifests were cleaned and clippy re-run with no warnings.",
+            "result": "pass"
+        },
+        "cargo_fmt_check": {
+            "command": "cargo fmt --check",
+            "result": "pass"
+        },
+        "cargo_test": {
+            "breakdown": {
+                "cfd-cli": 3,
+                "cfd-core": 6,
+                "cfd-io": 6,
+                "cfd-mcp": 11,
+                "doc_tests": 0
+            },
+            "command": "cargo test --workspace",
+            "result": "pass",
+            "tests_failed": 0,
+            "tests_ignored": 0,
+            "tests_passed": 26
+        },
+        "gmsh_import": {
+            "command": ".venv/bin/python -c \"import gmsh, matplotlib\"",
+            "result": "pass"
+        }
+    },
+    "measured_at_hkt": "2026-12-15T19:01:44+08:00",
+    "name": "skeleton and engineering baseline",
+    "phase": 0,
+    "tag": "v0.1.0"
+}
