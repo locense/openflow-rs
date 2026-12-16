@@ -109,8 +109,8 @@ pub fn solve_case_blocking(
 }
 
 /// [`solve_case_blocking`] with an optional warm-start initial field
-/// (Phase 8 sweep continuation on the same mesh; steady cases only,
-/// ignored for transient cases).
+/// (Phase 8 sweep continuation on the same mesh; transient cases
+/// warm-start from it too since Phase 10 URANS sweeps).
 pub fn solve_case_blocking_with_initial(
     definition: &CaseDefinition,
     mesh_path: &std::path::Path,
@@ -128,6 +128,7 @@ pub fn solve_case_blocking_with_initial(
         }
         config.attach_inlet_profiles(&import.mesh, definition);
         config.attach_mrf(&import.mesh, definition)?;
+        config.initial_fields = initial_field;
         let snapshots = Arc::new(Mutex::new(Vec::<SnapshotData>::new()));
         let callback: Option<SnapshotCallback> = if definition.snapshot_interval.is_some() {
             let mesh = import.mesh.clone();
@@ -138,12 +139,19 @@ pub fn solve_case_blocking_with_initial(
                     let path = dir
                         .join("snapshots")
                         .join(cfd_io::snapshot_file_name(view.step as u64));
-                    cfd_io::write_vtu(&path, &mesh, view.u, view.v, view.p).map_err(|err| {
-                        cfd_core::CoreError::Numerical(format!(
-                            "write snapshot {}: {err}",
-                            path.display()
-                        ))
-                    })?;
+                    let fields: Vec<(&str, &[f64])> = match (view.k, view.omega, view.nut) {
+                        (Some(k), Some(omega), Some(nut)) => {
+                            vec![("k", k), ("omega", omega), ("nut", nut)]
+                        }
+                        _ => Vec::new(),
+                    };
+                    cfd_io::write_vtu_with_fields(&path, &mesh, view.u, view.v, view.p, &fields)
+                        .map_err(|err| {
+                            cfd_core::CoreError::Numerical(format!(
+                                "write snapshot {}: {err}",
+                                path.display()
+                            ))
+                        })?;
                 }
                 if let Ok(mut guard) = collected.lock() {
                     guard.push(SnapshotData {
@@ -182,7 +190,8 @@ pub fn solve_case_blocking_with_initial(
             }
         }
         let transient = TransientData::from_result(&result, collected);
-        let final_fields = CaseResultData::final_fields_from_transient(&result);
+        let final_fields =
+            CaseResultData::final_fields_from_transient(definition, &import.mesh, &result);
         return Ok(CaseResultData {
             import,
             result: final_fields,

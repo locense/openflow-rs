@@ -299,6 +299,13 @@ pub struct CaseDefinition {
     /// final step, exported as `.pvd` + `step_XXXX.vtu`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_interval: Option<f64>,
+    /// URANS time-averaging window start [s] (transient, Phase 10):
+    /// when set, fields and integral metrics are time-averaged over
+    /// `[time_average_start, end_time]` (step-overlap weighted, with
+    /// first/second-half means for statistical convergence checks).
+    /// `None` (default) disables averaging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_average_start: Option<f64>,
     /// Wall patch whose force history `(t, Fx, Fy, Cd, Cl)` is recorded
     /// every time step (`None` = first wall patch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,6 +385,7 @@ impl Default for CaseDefinition {
             max_dt: None,
             max_growth_factor: 1.2,
             snapshot_interval: None,
+            time_average_start: None,
             force_patch: None,
             initial_velocity: None,
             turbulence_model: TurbulenceModel::Laminar,
@@ -523,6 +531,22 @@ impl CaseDefinition {
 
         if let Some(interval) = self.snapshot_interval {
             positive("snapshot_interval", interval)?;
+        }
+        if let Some(start) = self.time_average_start {
+            if !(start.is_finite() && start >= 0.0) {
+                return Err(CoreError::invalid_case(
+                    "time_average_start",
+                    format!("must be finite and >= 0, got {start}"),
+                ));
+            }
+            if let Some(end) = self.end_time {
+                if start >= end {
+                    return Err(CoreError::invalid_case(
+                        "time_average_start",
+                        format!("must be < end_time ({end}), got {start}"),
+                    ));
+                }
+            }
         }
         if let Some(name) = &self.force_patch {
             if name.trim().is_empty() {

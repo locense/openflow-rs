@@ -1,0 +1,1983 @@
+{
+ "phase": 10,
+ "server": {
+  "name": "openflow-rs",
+  "version": "0.9.0"
+ },
+ "flatplate": {
+  "setup": "Phase 9 verbatim: x in [0,2], H=0.25, top symmetry, U=1, rho=1, mu=1e-6, Re_L=2e6, 160x68 quad, growth 1.10, inlet I=0.001, mu_t/mu=10, 1200 iter",
+  "mesh_cells": 10880,
+  "compare_row": {
+   "case_id": "case-0001",
+   "cd": 0.00398659961058625,
+   "cl": -0.018683283757295225,
+   "converged": false,
+   "delta_p_total": null,
+   "efficiency": null,
+   "elapsed_seconds": 59.059297235,
+   "final_residual": 5.947937059029788e-06,
+   "flow_rate_q": null,
+   "force_patch": "plate",
+   "iterations": 1200,
+   "k_residual": 5.947937059029788e-06,
+   "mass_relative_imbalance": 6.52866649630397e-13,
+   "mesh_cells": 10880,
+   "mesh_nodes": 11109,
+   "name": "flatplate-sst",
+   "nut_ratio_max": 107.52547933237813,
+   "nut_ratio_mean": 11.2726849483212,
+   "omega_residual": 7.786622246897881e-09,
+   "outlet_backflow_fraction": 0.0,
+   "patch_flows": {
+    "inlet": -0.24999999999999994,
+    "outlet": 0.25000000000032657,
+    "plate": 0.0,
+    "top": 0.0
+   },
+   "shaft_power": null,
+   "solver": "steady",
+   "state": "completed",
+   "strouhal": null,
+   "time_average_backflow_fraction": null,
+   "time_average_end": null,
+   "time_average_samples": null,
+   "time_average_start": null,
+   "torque_z": null,
+   "turbulence_model": "k_omega_sst",
+   "yplus_max": 1.693563433573908,
+   "yplus_mean": 0.8517333712762157,
+   "yplus_min": 0.7848808360614121
+  },
+  "cf_comparison": {
+   "station_range_x": [
+    0.5,
+    1.95
+   ],
+   "stations": 116,
+   "mean_error_percent": -0.521700339235705,
+   "min_error_percent": -2.3305941883710934,
+   "max_error_percent": 0.9614343333677278,
+   "rms_error_percent": 1.0777999970314889,
+   "max_abs_error_percent": 2.3305941883710934
+  },
+  "uplus_profile": {
+   "x": 0.9937500000038046,
+   "u_tau": 0.04308661202876124,
+   "cf": 0.0037129122722339854,
+   "log_region_y_plus": [
+    50.0,
+    200.0
+   ],
+   "log_fit_slope": 3.02339044105484,
+   "log_fit_slope_theory": 2.4390243902439024,
+   "log_fit_intercept": 2.038173129414197,
+   "log_fit_intercept_theory": 5.0,
+   "mean_deviation_from_log_law": -0.24296981467129264,
+   "max_abs_deviation_from_log_law": 0.6086250330982832
+  },
+  "figures": [
+   "figures/phase10_flatplate_cf.png",
+   "figures/phase10_flatplate_uplus.png"
+  ]
+ },
+ "backstep": {
+  "configuration": "Driver & Seegmiller 1985: H=1, upstream height 8H, downstream 9H, ER=9/8, Re_H=U*H/nu=36000, U=1, nu=1/36000, upstream development 60H (uniform inlet, I=0.01, mu_t/mu=10), downstream 45H, structured quad blocks, y+~1 first cells on bottom/step-lip/top walls",
+  "experiment": {
+   "xr_over_h": 6.26,
+   "uncertainty": 0.1,
+   "source": "Driver & Seegmiller, AIAA J. 23(2), 1985, via NASA Turbulence Modeling Resource summary"
+  },
+  "mesh_cells": 32800,
+  "compare_row": {
+   "case_id": "case-0002",
+   "cd": 0.2433180515550345,
+   "cl": 7.894016289296201,
+   "converged": false,
+   "delta_p_total": null,
+   "efficiency": null,
+   "elapsed_seconds": 350.550121691,
+   "final_residual": 2.089802075230128e-05,
+   "flow_rate_q": null,
+   "force_patch": "upstream_bottom",
+   "iterations": 2500,
+   "k_residual": 2.089802075230128e-05,
+   "mass_relative_imbalance": 6.040681282808283e-10,
+   "mesh_cells": 32800,
+   "mesh_nodes": 33195,
+   "name": "backstep-sst",
+   "nut_ratio_max": 460.0820581083679,
+   "nut_ratio_mean": 33.37208664625176,
+   "omega_residual": 8.015182609715367e-07,
+   "outlet_backflow_fraction": 0.0,
+   "patch_flows": {
+    "bottom": 0.0,
+    "inlet": -8.0,
+    "outlet": 7.999999990334907,
+    "step": 0.0,
+    "top": 0.0,
+    "upstream_bottom": 0.0
+   },
+   "shaft_power": null,
+   "solver": "steady",
+   "state": "completed",
+   "strouhal": null,
+   "time_average_backflow_fraction": null,
+   "time_average_end": null,
+   "time_average_samples": null,
+   "time_average_start": null,
+   "torque_z": null,
+   "turbulence_model": "k_omega_sst",
+   "yplus_max": 8.288342030960573,
+   "yplus_mean": 0.9517817918852762,
+   "yplus_min": 0.025881663162356273
+  },
+  "xr_over_h": 5.97208754143879,
+  "xr_deviation_percent": -4.599240552096006,
+  "bottom_yplus": {
+   "y_plus_first_cell_min": 0.02588166316235627,
+   "y_plus_first_cell_mean": 0.5449559983354351,
+   "y_plus_first_cell_max": 0.78305305934433
+  },
+  "inlet_boundary_layer": {
+   "x": -0.9454,
+   "u_max": 1.0522881929103465,
+   "delta99_over_h": 0.8433419444412935,
+   "theta_over_h": 0.09953176596795225,
+   "re_theta": 3770.499677313312
+  },
+  "cf_curve": [
+   {
+    "x_over_h": 0.032603211634619045,
+    "cf": 7.566159829177866e-06,
+    "y_plus_first_cell": 0.04564028523875199
+   },
+   {
+    "x_over_h": 0.09813566672819005,
+    "cf": 2.3507881933096733e-05,
+    "y_plus_first_cell": 0.08044838772797337
+   },
+   {
+    "x_over_h": 0.1643234462043747,
+    "cf": 3.3799547750624696e-05,
+    "y_plus_first_cell": 0.09646417158811448
+   },
+   {
+    "x_over_h": 0.23117310338176697,
+    "cf": 3.5640082891768784e-05,
+    "y_plus_first_cell": 0.09905580850816642
+   },
+   {
+    "x_over_h": 0.2986912564714198,
+    "cf": 3.6568094298783374e-05,
+    "y_plus_first_cell": 0.10033714940347101
+   },
+   {
+    "x_over_h": 0.36688459100194615,
+    "cf": 3.9639993688434885e-05,
+    "y_plus_first_cell": 0.10446658134564396
+   },
+   {
+    "x_over_h": 0.43575985949538076,
+    "cf": 4.5867255936056805e-05,
+    "y_plus_first_cell": 0.11237299959762598
+   },
+   {
+    "x_over_h": 0.5053238805626279,
+    "cf": 5.2804263421533594e-05,
+    "y_plus_first_cell": 0.12057161797717923
+   },
+   {
+    "x_over_h": 0.5755835413549464,
+    "cf": 5.698210182619462e-05,
+    "y_plus_first_cell": 0.12525060335288116
+   },
+   {
+    "x_over_h": 0.6465457989458101,
+    "cf": 5.317748348418845e-05,
+    "y_plus_first_cell": 0.12099696726927618
+   },
+   {
+    "x_over_h": 0.7182176794871007,
+    "cf": 3.452309123390843e-05,
+    "y_plus_first_cell": 0.09749120365806242
+   },
+   {
+    "x_over_h": 0.7906062790318631,
+    "cf": -2.4331180065291037e-06,
+    "y_plus_first_cell": 0.02588166316235627
+   },
+   {
+    "x_over_h": 0.863718764944977,
+    "cf": -5.508874816303489e-05,
+    "y_plus_first_cell": 0.12315216360522234
+   },
+   {
+    "x_over_h": 0.9375623756558416,
+    "cf": -0.00011785243357308332,
+    "y_plus_first_cell": 0.1801274379262349
+   },
+   {
+    "x_over_h": 1.0121444220781879,
+    "cf": -0.00018597188295317853,
+    "y_plus_first_cell": 0.22627378340739224
+   },
+   {
+    "x_over_h": 1.0874722890734794,
+    "cf": -0.00025679028167669994,
+    "y_plus_first_cell": 0.26588870340823456
+   },
+   {
+    "x_over_h": 1.1635534346899823,
+    "cf": -0.00032906258496925096,
+    "y_plus_first_cell": 0.30098846136429963
+   },
+   {
+    "x_over_h": 1.2403953916256714,
+    "cf": -0.0004023396968436079,
+    "y_plus_first_cell": 0.33281817632357674
+   },
+   {
+    "x_over_h": 1.318005768179355,
+    "cf": -0.0004763836769558409,
+    "y_plus_first_cell": 0.3621504510766902
+   },
+   {
+    "x_over_h": 1.396392248078981,
+    "cf": -0.0005509800680577337,
+    "y_plus_first_cell": 0.3894740606625564
+   },
+   {
+    "x_over_h": 1.4755625925565359,
+    "cf": -0.0006258468965619336,
+    "y_plus_first_cell": 0.4150922700164281
+   },
+   {
+    "x_over_h": 1.5555246407888603,
+    "cf": -0.0007006516908905041,
+    "y_plus_first_cell": 0.4391993428140318
+   },
+   {
+    "x_over_h": 1.6362863097723428,
+    "cf": -0.0007750261857758095,
+    "y_plus_first_cell": 0.4619221442050847
+   },
+   {
+    "x_over_h": 1.7178555953328676,
+    "cf": -0.0008485900219855327,
+    "y_plus_first_cell": 0.48334758699688457
+   },
+   {
+    "x_over_h": 1.800240573704189,
+    "cf": -0.0009209572824573719,
+    "y_plus_first_cell": 0.5035357819887889
+   },
+   {
+    "x_over_h": 1.8834494020291068,
+    "cf": -0.0009917673485393937,
+    "y_plus_first_cell": 0.5225351349243035
+   },
+   {
+    "x_over_h": 1.9674903182955195,
+    "cf": -0.0010606715551757923,
+    "y_plus_first_cell": 0.5403822253899542
+   },
+   {
+    "x_over_h": 2.0523716435206887,
+    "cf": -0.0011273108013183381,
+    "y_plus_first_cell": 0.5570990636109284
+   },
+   {
+    "x_over_h": 2.1381017823029422,
+    "cf": -0.0011913043092342294,
+    "y_plus_first_cell": 0.5726931001693737
+   },
+   {
+    "x_over_h": 2.224689222808978,
+    "cf": -0.0012522543358416244,
+    "y_plus_first_cell": 0.5871605470286341
+   },
+   {
+    "x_over_h": 2.31214253789815,
+    "cf": -0.0013097649642473267,
+    "y_plus_first_cell": 0.6004920732304261
+   },
+   {
+    "x_over_h": 2.4004703862608574,
+    "cf": -0.0013634553484422611,
+    "y_plus_first_cell": 0.6126762624227091
+   },
+   {
+    "x_over_h": 2.4896815130263916,
+    "cf": -0.001412982722177402,
+    "y_plus_first_cell": 0.6237047047724771
+   },
+   {
+    "x_over_h": 2.579784750930379,
+    "cf": -0.0014580418593057318,
+    "y_plus_first_cell": 0.633571437971732
+   },
+   {
+    "x_over_h": 2.67078902151927,
+    "cf": -0.0014983361247118197,
+    "y_plus_first_cell": 0.6422664251285157
+   },
+   {
+    "x_over_h": 2.7627033346909498,
+    "cf": -0.0015335719242145264,
+    "y_plus_first_cell": 0.6497745078034044
+   },
+   {
+    "x_over_h": 2.855536790463683,
+    "cf": -0.0015634609027815414,
+    "y_plus_first_cell": 0.6560759335372792
+   },
+   {
+    "x_over_h": 2.949298580793946,
+    "cf": -0.0015877310605192287,
+    "y_plus_first_cell": 0.6611485728799186
+   },
+   {
+    "x_over_h": 3.043997989175213,
+    "cf": -0.0016061335657087856,
+    "y_plus_first_cell": 0.6649690367374249
+   },
+   {
+    "x_over_h": 3.1396443913538894,
+    "cf": -0.0016184606250432634,
+    "y_plus_first_cell": 0.6675159745591008
+   },
+   {
+    "x_over_h": 3.2362472571847967,
+    "cf": -0.0016245490455870878,
+    "y_plus_first_cell": 0.6687703464365343
+   },
+   {
+    "x_over_h": 3.333816151958528,
+    "cf": -0.0016242815027399393,
+    "y_plus_first_cell": 0.6687152751260278
+   },
+   {
+    "x_over_h": 3.4323607360778903,
+    "cf": -0.0016175751690758143,
+    "y_plus_first_cell": 0.6673333513746532
+   },
+   {
+    "x_over_h": 3.5318907658415473,
+    "cf": -0.001604371837660005,
+    "y_plus_first_cell": 0.6646042426596617
+   },
+   {
+    "x_over_h": 3.632416095935386,
+    "cf": -0.001584606878850606,
+    "y_plus_first_cell": 0.6604977808787361
+   },
+   {
+    "x_over_h": 3.7339466797288905,
+    "cf": -0.0015582408536184875,
+    "y_plus_first_cell": 0.6549797718031424
+   },
+   {
+    "x_over_h": 3.836492569567607,
+    "cf": -0.0015252655059704767,
+    "y_plus_first_cell": 0.6480124035731121
+   },
+   {
+    "x_over_h": 3.940063918207139,
+    "cf": -0.0014857109267907495,
+    "y_plus_first_cell": 0.6395547857625314
+   },
+   {
+    "x_over_h": 4.0446709802657965,
+    "cf": -0.0014396486767815745,
+    "y_plus_first_cell": 0.6295625062164355
+   },
+   {
+    "x_over_h": 4.150324113151807,
+    "cf": -0.0013872331861457384,
+    "y_plus_first_cell": 0.617995523455412
+   },
+   {
+    "x_over_h": 4.257033777442654,
+    "cf": -0.0013286690935477667,
+    "y_plus_first_cell": 0.6048100662945665
+   },
+   {
+    "x_over_h": 4.364810538395778,
+    "cf": -0.001264221414639465,
+    "y_plus_first_cell": 0.5899594548776532
+   },
+   {
+    "x_over_h": 4.473665066934739,
+    "cf": -0.0011941514923777734,
+    "y_plus_first_cell": 0.5733770518019999
+   },
+   {
+    "x_over_h": 4.583608140644529,
+    "cf": -0.0011188421782734447,
+    "y_plus_first_cell": 0.555002589496588
+   },
+   {
+    "x_over_h": 4.694650644798563,
+    "cf": -0.0010387017009302992,
+    "y_plus_first_cell": 0.534756430587165
+   },
+   {
+    "x_over_h": 4.806803573395556,
+    "cf": -0.0009542129760128655,
+    "y_plus_first_cell": 0.5125464778142422
+   },
+   {
+    "x_over_h": 4.920078031340719,
+    "cf": -0.000865863020816297,
+    "y_plus_first_cell": 0.48824206130726
+   },
+   {
+    "x_over_h": 5.03448523443568,
+    "cf": -0.000774106600485067,
+    "y_plus_first_cell": 0.4616480225730691
+   },
+   {
+    "x_over_h": 5.150036509357115,
+    "cf": -0.0006795201448945397,
+    "y_plus_first_cell": 0.4325255454715749
+   },
+   {
+    "x_over_h": 5.2667432964486025,
+    "cf": -0.0005826948177314754,
+    "y_plus_first_cell": 0.4005264231293759
+   },
+   {
+    "x_over_h": 5.384617151445229,
+    "cf": -0.0004841467973553847,
+    "y_plus_first_cell": 0.3650893177932726
+   },
+   {
+    "x_over_h": 5.5036697455420915,
+    "cf": -0.00038441603710940176,
+    "y_plus_first_cell": 0.32532043402341887
+   },
+   {
+    "x_over_h": 5.623912866030993,
+    "cf": -0.0002840561190605538,
+    "y_plus_first_cell": 0.2796486125534089
+   },
+   {
+    "x_over_h": 5.745358417516709,
+    "cf": -0.00018356697362651887,
+    "y_plus_first_cell": 0.22480598454408784
+   },
+   {
+    "x_over_h": 5.868018424269152,
+    "cf": -8.34167622460422e-05,
+    "y_plus_first_cell": 0.15154348099976708
+   },
+   {
+    "x_over_h": 5.991905031510007,
+    "cf": 1.5884739897325912e-05,
+    "y_plus_first_cell": 0.06613032367130942
+   },
+   {
+    "x_over_h": 6.117030505033906,
+    "cf": 0.00011394523405215635,
+    "y_plus_first_cell": 0.17711635940667242
+   },
+   {
+    "x_over_h": 6.243407233067538,
+    "cf": 0.00021039148965670286,
+    "y_plus_first_cell": 0.24067150772588433
+   },
+   {
+    "x_over_h": 6.371047728176212,
+    "cf": 0.00030489592751238494,
+    "y_plus_first_cell": 0.2897252899387364
+   },
+   {
+    "x_over_h": 6.49996462807311,
+    "cf": 0.00039713763043204266,
+    "y_plus_first_cell": 0.3306595835871912
+   },
+   {
+    "x_over_h": 6.630170697010652,
+    "cf": 0.00048689093607938867,
+    "y_plus_first_cell": 0.3661225169410708
+   },
+   {
+    "x_over_h": 6.76167882664235,
+    "cf": 0.0005739271814680034,
+    "y_plus_first_cell": 0.39750170077441066
+   },
+   {
+    "x_over_h": 6.894502037456431,
+    "cf": 0.0006580611450468765,
+    "y_plus_first_cell": 0.42564125867725533
+   },
+   {
+    "x_over_h": 7.028653480247735,
+    "cf": 0.0007391888048101949,
+    "y_plus_first_cell": 0.4511160561040489
+   },
+   {
+    "x_over_h": 7.164146437050156,
+    "cf": 0.0008172327437997076,
+    "y_plus_first_cell": 0.47433314606345955
+   },
+   {
+    "x_over_h": 7.300994323209087,
+    "cf": 0.0008921594644529286,
+    "y_plus_first_cell": 0.4956006164545519
+   },
+   {
+    "x_over_h": 7.439210688381397,
+    "cf": 0.0009639081957966263,
+    "y_plus_first_cell": 0.5151437449644305
+   },
+   {
+    "x_over_h": 7.578809217542237,
+    "cf": 0.001032456056471591,
+    "y_plus_first_cell": 0.5331462790234633
+   },
+   {
+    "x_over_h": 7.719803732587176,
+    "cf": 0.0010977890388609846,
+    "y_plus_first_cell": 0.5497560778945353
+   },
+   {
+    "x_over_h": 7.862208192841628,
+    "cf": 0.0011599156631596887,
+    "y_plus_first_cell": 0.5650980399034984
+   },
+   {
+    "x_over_h": 8.006036697257699,
+    "cf": 0.0012188813447486493,
+    "y_plus_first_cell": 0.5792837013799965
+   },
+   {
+    "x_over_h": 8.151303486662583,
+    "cf": 0.0012747669917453316,
+    "y_plus_first_cell": 0.5924149355815473
+   },
+   {
+    "x_over_h": 8.298022944359099,
+    "cf": 0.0013276693952628447,
+    "y_plus_first_cell": 0.6045824921893805
+   },
+   {
+    "x_over_h": 8.446209596746407,
+    "cf": 0.0013776950116637721,
+    "y_plus_first_cell": 0.6158672884780956
+   },
+   {
+    "x_over_h": 8.595878115073248,
+    "cf": 0.0014249718129872844,
+    "y_plus_first_cell": 0.6263451678458141
+   },
+   {
+    "x_over_h": 8.747043318346357,
+    "cf": 0.00146964909448269,
+    "y_plus_first_cell": 0.6360883186011473
+   },
+   {
+    "x_over_h": 8.89972017405847,
+    "cf": 0.0015118548268493377,
+    "y_plus_first_cell": 0.6451573357693382
+   },
+   {
+    "x_over_h": 9.05392379836012,
+    "cf": 0.0015517045086845915,
+    "y_plus_first_cell": 0.6536046080412123
+   },
+   {
+    "x_over_h": 9.209669458488772,
+    "cf": 0.001589312394376915,
+    "y_plus_first_cell": 0.6614777332956091
+   },
+   {
+    "x_over_h": 9.366972575242833,
+    "cf": 0.0016247848442286022,
+    "y_plus_first_cell": 0.6688188797257472
+   },
+   {
+    "x_over_h": 9.525848723822053,
+    "cf": 0.0016582270769573257,
+    "y_plus_first_cell": 0.6756668247441077
+   },
+   {
+    "x_over_h": 9.686313634124462,
+    "cf": 0.0016897432528921383,
+    "y_plus_first_cell": 0.6820574466421155
+   },
+   {
+    "x_over_h": 9.848383193291427,
+    "cf": 0.001719437102014929,
+    "y_plus_first_cell": 0.688024243109934
+   },
+   {
+    "x_over_h": 10.012073447757977,
+    "cf": 0.0017474140127288235,
+    "y_plus_first_cell": 0.6935990688062269
+   },
+   {
+    "x_over_h": 10.177400604187731,
+    "cf": 0.0017737779040494395,
+    "y_plus_first_cell": 0.6988117756858472
+   },
+   {
+    "x_over_h": 10.344381032143685,
+    "cf": 0.0017986342952667701,
+    "y_plus_first_cell": 0.7036910531862642
+   },
+   {
+    "x_over_h": 10.513031265121864,
+    "cf": 0.0018220951447824628,
+    "y_plus_first_cell": 0.708265552565823
+   },
+   {
+    "x_over_h": 10.683368001015975,
+    "cf": 0.0018442562449680012,
+    "y_plus_first_cell": 0.7125596495995913
+   },
+   {
+    "x_over_h": 10.85540810431927,
+    "cf": 0.0018652007495698793,
+    "y_plus_first_cell": 0.7165943589009475
+   },
+   {
+    "x_over_h": 11.029168608347536,
+    "cf": 0.0018850089679124898,
+    "y_plus_first_cell": 0.72038938483598
+   },
+   {
+    "x_over_h": 11.204666716948635,
+    "cf": 0.001903754781180943,
+    "y_plus_first_cell": 0.7239625447192084
+   },
+   {
+    "x_over_h": 11.381919806240536,
+    "cf": 0.0019215053346145526,
+    "y_plus_first_cell": 0.7273298165525685
+   },
+   {
+    "x_over_h": 11.56094542638932,
+    "cf": 0.0019383222733029045,
+    "y_plus_first_cell": 0.7305056638610323
+   },
+   {
+    "x_over_h": 11.741761302860759,
+    "cf": 0.0019542625369340606,
+    "y_plus_first_cell": 0.7335032589245969
+   },
+   {
+    "x_over_h": 11.924385338257895,
+    "cf": 0.0019693787832907265,
+    "y_plus_first_cell": 0.7363346229763973
+   },
+   {
+    "x_over_h": 12.108835614200121,
+    "cf": 0.0019837213069002755,
+    "y_plus_first_cell": 0.7390110350436677
+   },
+   {
+    "x_over_h": 12.295130393233345,
+    "cf": 0.001997338088463348,
+    "y_plus_first_cell": 0.7415430797755417
+   },
+   {
+    "x_over_h": 12.483288120226828,
+    "cf": 0.002010276508323514,
+    "y_plus_first_cell": 0.7439409983273337
+   },
+   {
+    "x_over_h": 12.673327424347008,
+    "cf": 0.002022586796800988,
+    "y_plus_first_cell": 0.7462153498074106
+   },
+   {
+    "x_over_h": 12.865267121642109,
+    "cf": 0.002034314269264909,
+    "y_plus_first_cell": 0.7483755960760191
+   },
+   {
+    "x_over_h": 13.059126215992,
+    "cf": 0.0020454953967380704,
+    "y_plus_first_cell": 0.7504294126384813
+   },
+   {
+    "x_over_h": 13.254923901192745,
+    "cf": 0.002056164520656469,
+    "y_plus_first_cell": 0.7523839541510521
+   },
+   {
+    "x_over_h": 13.452679563097547,
+    "cf": 0.0020663536022503324,
+    "y_plus_first_cell": 0.7542458255538302
+   },
+   {
+    "x_over_h": 13.652412781225543,
+    "cf": 0.0020760943289064577,
+    "y_plus_first_cell": 0.7560214811072442
+   },
+   {
+    "x_over_h": 13.854143331529105,
+    "cf": 0.0020854114252092,
+    "y_plus_first_cell": 0.7577160186820826
+   },
+   {
+    "x_over_h": 14.057891187540275,
+    "cf": 0.002094332246306375,
+    "y_plus_first_cell": 0.7593349404003457
+   },
+   {
+    "x_over_h": 14.26367652208765,
+    "cf": 0.002102871754538742,
+    "y_plus_first_cell": 0.7608814358401517
+   },
+   {
+    "x_over_h": 14.4715197101846,
+    "cf": 0.0021110636344985967,
+    "y_plus_first_cell": 0.7623620279995726
+   },
+   {
+    "x_over_h": 14.68144133028726,
+    "cf": 0.002118864334981833,
+    "y_plus_first_cell": 0.7637692509136297
+   },
+   {
+    "x_over_h": 14.893462166691851,
+    "cf": 0.0021253683734217955,
+    "y_plus_first_cell": 0.7649405808134695
+   },
+   {
+    "x_over_h": 15.1329824176039,
+    "cf": 0.0021333279043705316,
+    "y_plus_first_cell": 0.7663715982576185
+   },
+   {
+    "x_over_h": 15.402936722361215,
+    "cf": 0.0021423618888898373,
+    "y_plus_first_cell": 0.7679925574677348
+   },
+   {
+    "x_over_h": 15.680989652522307,
+    "cf": 0.002150221088952439,
+    "y_plus_first_cell": 0.7693999484799774
+   },
+   {
+    "x_over_h": 15.967384171164753,
+    "cf": 0.0021578774943930867,
+    "y_plus_first_cell": 0.7707685527000481
+   },
+   {
+    "x_over_h": 16.26237052883144,
+    "cf": 0.0021653145433684234,
+    "y_plus_first_cell": 0.7720956236270973
+   },
+   {
+    "x_over_h": 16.56620647946354,
+    "cf": 0.0021725090469694856,
+    "y_plus_first_cell": 0.7733772476434511
+   },
+   {
+    "x_over_h": 16.87915750936918,
+    "cf": 0.0021792268467272806,
+    "y_plus_first_cell": 0.7745720374677637
+   },
+   {
+    "x_over_h": 17.201497070107223,
+    "cf": 0.0021856965802028406,
+    "y_plus_first_cell": 0.7757209680540038
+   },
+   {
+    "x_over_h": 17.533506815113714,
+    "cf": 0.0021920147117244597,
+    "y_plus_first_cell": 0.7768413363570699
+   },
+   {
+    "x_over_h": 17.875476850800332,
+    "cf": 0.002198203157924931,
+    "y_plus_first_cell": 0.7779371439051144
+   },
+   {
+    "x_over_h": 18.227705989366207,
+    "cf": 0.0022042618360144654,
+    "y_plus_first_cell": 0.7790084797153698
+   },
+   {
+    "x_over_h": 18.590502003401,
+    "cf": 0.0022101909612658255,
+    "y_plus_first_cell": 0.7800554826057493
+   },
+   {
+    "x_over_h": 18.964181895975607,
+    "cf": 0.0022159911578899794,
+    "y_plus_first_cell": 0.781078360437007
+   },
+   {
+    "x_over_h": 19.349072183818542,
+    "cf": 0.0022216636401765303,
+    "y_plus_first_cell": 0.7820774215977163
+   },
+   {
+    "x_over_h": 19.745509180706023,
+    "cf": 0.0022272101266107795,
+    "y_plus_first_cell": 0.78305305934433
+   }
+  ],
+  "figure": "figures/phase10_backstep_cf.png"
+ },
+ "impeller": {
+  "geometry": {
+   "blades": 6,
+   "blade_outlet_angle_deg": 40.0,
+   "inner_radius": 0.35,
+   "blade_tip_radius": 0.8,
+   "rotor_radius": 0.85,
+   "outer_radius": 1.3,
+   "surface_size": 0.035,
+   "boundary_layer_first_height": 0.0016,
+   "boundary_layer_ratio": 1.2,
+   "boundary_layer_layers": 12
+  },
+  "mesh": {
+   "cells": 9157,
+   "cell_types": {
+    "other": 0,
+    "quad4": 2832,
+    "tri3": 6325
+   },
+   "max_non_orthogonality_deg": 81.65435270887791,
+   "max_aspect_ratio": 20.070006291481583
+  },
+  "operating": {
+   "rho": 1.0,
+   "mu": 6.400000000000001e-05,
+   "omega": 2.0,
+   "re_omega": 20000.0,
+   "urans": {
+    "dt": 0.01,
+    "end_time": 3.0,
+    "time_average_start": 1.5,
+    "outer_iterations_per_step": 40,
+    "residual_tolerance": 1e-06,
+    "warm_start": "steady solution of the same point"
+   }
+  },
+  "steady_sweep": {
+   "bep": {
+    "case_id": "case-0004",
+    "delta_p_total": 1.6067187503340434,
+    "efficiency": 0.756021033572641,
+    "flow_rate_q": 0.8043964068855795,
+    "parameter_value": 0.4,
+    "shaft_power": 1.7095275557835536
+   },
+   "cancelled": 0,
+   "case_ids": [
+    "case-0003",
+    "case-0004",
+    "case-0005",
+    "case-0006",
+    "case-0007",
+    "case-0008",
+    "case-0009"
+   ],
+   "completed": 7,
+   "failed": 0,
+   "notes": {
+    "bep": "completed point with maximum efficiency (null when no point has pump metrics)",
+    "execution": "sequential, in the order given; fixed-mesh sweeps warm-start each point from the nearest completed point (continuation, reported as warm_start/warm_start_from per row); failed points are reported and do not abort the batch; cancelling the running point stops the remaining points",
+    "pump_metrics": "compare_cases conventions: Q = inlet mass flow / rho, delta_p_total = mass-weighted total-pressure rise, torque_z = rotating-wall torque on the fluid, shaft_power = omega*torque_z, efficiency = Q*delta_p_total/shaft_power"
+   },
+   "parameter": "inlet_radial_velocity",
+   "points": [
+    {
+     "case_id": "case-0003",
+     "cd": 0.027743513965674822,
+     "cl": -0.09243218655346797,
+     "converged": false,
+     "delta_p_total": 1.7305296537118002,
+     "efficiency": 0.6505024817729816,
+     "elapsed_seconds": 110.508880214,
+     "final_residual": 0.010200924570057767,
+     "flow_rate_q": 0.5027477543034872,
+     "force_patch": "blades",
+     "iterations": 2000,
+     "k_residual": 0.010200924570057767,
+     "mass_relative_imbalance": 8.633691272978646e-06,
+     "mesh_cells": 9157,
+     "mesh_nodes": 6256,
+     "name": "phase10-steady-inlet_radial_velocity-0.25",
+     "nut_ratio_max": 138.68288083183296,
+     "nut_ratio_mean": 40.956161506788376,
+     "omega_residual": 0.002738331360247356,
+     "outlet_backflow_fraction": 0.28342245989304815,
+     "parameter": "inlet_radial_velocity",
+     "parameter_value": 0.25,
+     "patch_flows": {
+      "blades": 7.551251290927041e-15,
+      "inlet": -0.5027477543034872,
+      "outlet": 0.5026759294369505
+     },
+     "shaft_power": 1.3374582288877823,
+     "solver": "steady",
+     "state": "completed",
+     "strouhal": null,
+     "sweep_elapsed_seconds": 110.627271073,
+     "time_average_backflow_fraction": null,
+     "time_average_end": null,
+     "time_average_samples": null,
+     "time_average_start": null,
+     "torque_z": 0.6687291144438912,
+     "turbulence_model": "k_omega_sst",
+     "warm_start": false,
+     "warm_start_from": null,
+     "yplus_max": 8.513244136507288,
+     "yplus_mean": 1.0526334856122952,
+     "yplus_min": 0.054822431066871874
+    },
+    {
+     "case_id": "case-0004",
+     "cd": -0.019466967803847244,
+     "cl": 0.027701507308362308,
+     "converged": false,
+     "delta_p_total": 1.6067187503340434,
+     "efficiency": 0.756021033572641,
+     "elapsed_seconds": 85.952115471,
+     "final_residual": 0.007607330548917887,
+     "flow_rate_q": 0.8043964068855795,
+     "force_patch": "blades",
+     "iterations": 2000,
+     "k_residual": 0.007607330548917887,
+     "mass_relative_imbalance": 1.748094459911201e-06,
+     "mesh_cells": 9157,
+     "mesh_nodes": 6256,
+     "name": "phase10-steady-inlet_radial_velocity-0.4",
+     "nut_ratio_max": 104.30210155888591,
+     "nut_ratio_mean": 22.52501680489488,
+     "omega_residual": 0.0009965840052860043,
+     "outlet_backflow_fraction": 0.1443850267379679,
+     "parameter": "inlet_radial_velocity",
+     "parameter_value": 0.4,
+     "patch_flows": {
+      "blades": 7.551251290927041e-15,
+      "inlet": -0.8043964068855795,
+      "outlet": 0.8043820796509314
+     },
+     "shaft_power": 1.7095275557835536,
+     "solver": "steady",
+     "state": "completed",
+     "strouhal": null,
+     "sweep_elapsed_seconds": 86.036761402,
+     "time_average_backflow_fraction": null,
+     "time_average_end": null,
+     "time_average_samples": null,
+     "time_average_start": null,
+     "torque_z": 0.8547637778917768,
+     "turbulence_model": "k_omega_sst",
+     "warm_start": true,
+     "warm_start_from": 0.25,
+     "yplus_max": 9.537203857804757,
+     "yplus_mean": 1.2255529534789718,
+     "yplus_min": 0.07231815886853886
+    },
+    {
+     "case_id": "case-0005",
+     "cd": 0.00124396855067626,
+     "cl": -0.001560703421808039,
+     "converged": false,
+     "delta_p_total": 1.1525232785925053,
+     "efficiency": 0.7265987248400095,
+     "elapsed_seconds": 72.124313044,
+     "final_residual": 0.00020023131649372813,
+     "flow_rate_q": 1.1060450594676718,
+     "force_patch": "blades",
+     "iterations": 2000,
+     "k_residual": 0.00020023131649372813,
+     "mass_relative_imbalance": 5.94898976350573e-10,
+     "mesh_cells": 9157,
+     "mesh_nodes": 6256,
+     "name": "phase10-steady-inlet_radial_velocity-0.55",
+     "nut_ratio_max": 44.88129242980981,
+     "nut_ratio_mean": 19.660637971090672,
+     "omega_residual": 1.3565770204279428e-05,
+     "outlet_backflow_fraction": 0.0,
+     "parameter": "inlet_radial_velocity",
+     "parameter_value": 0.55,
+     "patch_flows": {
+      "blades": 7.551251290927041e-15,
+      "inlet": -1.1060450594676718,
+      "outlet": 1.1060450646081819
+     },
+     "shaft_power": 1.7543970758955165,
+     "solver": "steady",
+     "state": "completed",
+     "strouhal": null,
+     "sweep_elapsed_seconds": 72.238688119,
+     "time_average_backflow_fraction": null,
+     "time_average_end": null,
+     "time_average_samples": null,
+     "time_average_start": null,
+     "torque_z": 0.8771985379477583,
+     "turbulence_model": "k_omega_sst",
+     "warm_start": true,
+     "warm_start_from": 0.4,
+     "yplus_max": 10.45000376003411,
+     "yplus_mean": 1.38314260425153,
+     "yplus_min": 0.13329153190454066
+    },
+    {
+     "case_id": "case-0006",
+     "cd": 0.00011696387083194732,
+     "cl": -0.00028782205709291804,
+     "converged": false,
+     "delta_p_total": 0.8916879340397983,
+     "efficiency": 0.7329900167793177,
+     "elapsed_seconds": 74.677418417,
+     "final_residual": 1.4124086915815047e-05,
+     "flow_rate_q": 1.407693712049763,
+     "force_patch": "blades",
+     "iterations": 2000,
+     "k_residual": 1.4124086915815047e-05,
+     "mass_relative_imbalance": 1.3430396175077108e-17,
+     "mesh_cells": 9157,
+     "mesh_nodes": 6256,
+     "name": "phase10-steady-inlet_radial_velocity-0.7",
+     "nut_ratio_max": 46.734675078945216,
+     "nut_ratio_mean": 19.138379981412566,
+     "omega_residual": 1.7332653433204505e-14,
+     "outlet_backflow_fraction": 0.22994652406417113,
+     "parameter": "inlet_radial_velocity",
+     "parameter_value": 0.7,
+     "patch_flows": {
+      "blades": 7.551251290927041e-15,
+      "inlet": -1.407693712049763,
+      "outlet": 1.407693712049757
+     },
+     "shaft_power": 1.7124701143595245,
+     "solver": "steady",
+     "state": "completed",
+     "strouhal": null,
+     "sweep_elapsed_seconds": 74.798419074,
+     "time_average_backflow_fraction": null,
+     "time_average_end": null,
+     "time_average_samples": null,
+     "time_average_start": null,
+     "torque_z": 0.8562350571797622,
+     "turbulence_model": "k_omega_sst",
+     "warm_start": true,
+     "warm_start_from": 0.55,
+     "yplus_max": 11.304817002471792,
+     "yplus_mean": 1.6469093152627967,
+     "yplus_min": 0.385168386937145
+    },
+    {
+     "case_id": "case-0007",
+     "cd": 0.0001462772589296303,
+     "cl": 0.0005223746984324172,
+     "converged": false,
+     "delta_p_total": 0.7828486814287422,
+     "efficiency": 0.752674792947327,
+     "elapsed_seconds": 71.595751321,
+     "final_residual": 2.089052596554759e-06,
+     "flow_rate_q": 1.8098919154925541,
+     "force_patch": "blades",
+     "iterations": 2000,
+     "k_residual": 2.089052596554759e-06,
+     "mass_relative_imbalance": 1.519160407113157e-16,
+     "mesh_cells": 9157,
+     "mesh_nodes": 6256,
+     "name": "phase10-steady-inlet_radial_velocity-0.9",
+     "nut_ratio_max": 40.541498380485116,
+     "nut_ratio_mean": 17.799954172879268,
+     "omega_residual": 2.361076665362983e-16,
+     "outlet_backflow_fraction": 0.0,
+     "parameter": "inlet_radial_velocity",
+     "parameter_value": 0.9,
+     "patch_flows": {
+      "blades": 7.551251290927041e-15,
+      "inlet": -1.8098919154925541,
+      "outlet": 1.8098919154925466
+     },
+     "shaft_power": 1.8824484529682406,
+     "solver": "steady",
+     "state": "completed",
+     "strouhal": null,
+     "sweep_elapsed_seconds": 71.657947723,
+     "time_average_backflow_fraction": null,
+     "time_average_end": null,
+     "time_average_samples": null,
+     "time_average_start": null,
+     "torque_z": 0.9412242264841203,
+     "turbulence_model": "k_omega_sst",
+     "warm_start": true,
+     "warm_start_from": 0.7,
+     "yplus_max": 12.37225103256646,
+     "yplus_mean": 1.7924855850176062,
+     "yplus_min": 0.042291231091727575
+    },
+    {
+     "case_id": "case-0008",
+     "cd": 9.032899901102818e-05,
+     "cl": 0.000978286724534637,
+     "converged": false,
+     "delta_p_total": 0.683721443139091,
+     "efficiency": 0.753486463859515,
+     "elapsed_seconds": 74.529628159,
+     "final_residual": 1.5839572480815127e-06,
+     "flow_rate_q": 2.2120901189353437,
+     "force_patch": "blades",
+     "iterations": 2000,
+     "k_residual": 1.5839572480815127e-06,
+     "mass_relative_imbalance": 2.0778801284753245e-17,
+     "mesh_cells": 9157,
+     "mesh_nodes": 6256,
+     "name": "phase10-steady-inlet_radial_velocity-1.1",
+     "nut_ratio_max": 33.08022811174707,
+     "nut_ratio_mean": 15.64691075768145,
+     "omega_residual": 2.3849091357761438e-15,
+     "outlet_backflow_fraction": 0.0,
+     "parameter": "inlet_radial_velocity",
+     "parameter_value": 1.1,
+     "patch_flows": {
+      "blades": 7.551251290927041e-15,
+      "inlet": -2.2120901189353437,
+      "outlet": 2.2120901189353352
+     },
+     "shaft_power": 2.007273549049699,
+     "solver": "steady",
+     "state": "completed",
+     "strouhal": null,
+     "sweep_elapsed_seconds": 74.618582562,
+     "time_average_backflow_fraction": null,
+     "time_average_end": null,
+     "time_average_samples": null,
+     "time_average_start": null,
+     "torque_z": 1.0036367745248496,
+     "turbulence_model": "k_omega_sst",
+     "warm_start": true,
+     "warm_start_from": 0.9,
+     "yplus_max": 13.293061855123527,
+     "yplus_mean": 1.9478340954252358,
+     "yplus_min": 0.0743415508124435
+    },
+    {
+     "case_id": "case-0009",
+     "cd": 0.0002948371831343052,
+     "cl": 0.00115102052212315,
+     "converged": true,
+     "delta_p_total": 0.5965615895181324,
+     "efficiency": 0.7525790980061992,
+     "elapsed_seconds": 10.610454734,
+     "final_residual": 9.744615529937429e-07,
+     "flow_rate_q": 2.6142883223781332,
+     "force_patch": "blades",
+     "iterations": 279,
+     "k_residual": 9.744615529937429e-07,
+     "mass_relative_imbalance": 3.7384683794138443e-10,
+     "mesh_cells": 9157,
+     "mesh_nodes": 6256,
+     "name": "phase10-steady-inlet_radial_velocity-1.3",
+     "nut_ratio_max": 25.103225636948267,
+     "nut_ratio_mean": 13.98518864021455,
+     "omega_residual": 1.4030354305134335e-07,
+     "outlet_backflow_fraction": 0.0,
+     "parameter": "inlet_radial_velocity",
+     "parameter_value": 1.3,
+     "patch_flows": {
+      "blades": 7.551251290927041e-15,
+      "inlet": -2.6142883223781332,
+      "outlet": 2.6142883267362387
+     },
+     "shaft_power": 2.072319044188687,
+     "solver": "steady",
+     "state": "completed",
+     "strouhal": null,
+     "sweep_elapsed_seconds": 10.736223054,
+     "time_average_backflow_fraction": null,
+     "time_average_end": null,
+     "time_average_samples": null,
+     "time_average_start": null,
+     "torque_z": 1.0361595220943436,
+     "turbulence_model": "k_omega_sst",
+     "warm_start": true,
+     "warm_start_from": 1.1,
+     "yplus_max": 14.288214112369271,
+     "yplus_mean": 2.1031174523744465,
+     "yplus_min": 0.080300246366819
+    }
+   ]
+  },
+  "urans_rows": [
+   {
+    "case_id": "case-0010",
+    "cd": 0.02000939247134209,
+    "cl": -0.049170174451172714,
+    "cl_amplitude": 0.05849070320630152,
+    "converged": false,
+    "delta_p_total": 1.5515358318842198,
+    "efficiency": 0.5368528569017016,
+    "elapsed_seconds": 756.644447256,
+    "final_residual": 6.253430689497784e-06,
+    "flow_rate_q": 0.5027477543034882,
+    "force_patch": "blades",
+    "iterations": 32000,
+    "k_residual": 6.253430689497784e-06,
+    "mass_relative_imbalance": 3.231971794070974e-12,
+    "mesh_cells": 9157,
+    "mesh_nodes": 6256,
+    "name": "impeller-urans-0.25",
+    "nut_ratio_max": 127.71599049137912,
+    "nut_ratio_mean": 50.086605960961464,
+    "omega_residual": 1.270147182539028e-12,
+    "outlet_backflow_fraction": 0.4199465240641711,
+    "patch_flows": {
+     "blades": 1.4051260155412137e-16,
+     "inlet": -0.5027477543034882,
+     "outlet": 0.5027477543275165
+    },
+    "shaft_power": 1.4529701112198992,
+    "solver": "transient",
+    "state": "completed",
+    "strouhal": 0.6068849907936547,
+    "time_average_backflow_fraction": 0.4199465240641711,
+    "time_average_end": 8.0,
+    "time_average_first_half": {
+     "delta_p_total": 1.5212198177976026,
+     "efficiency": 0.5261942217684407,
+     "flow_rate_q": 0.5027477543034874,
+     "mass_relative_imbalance": 5.3769397414524e-12,
+     "shaft_power": 1.4534364224475689,
+     "torque_z": 0.7267182112237844
+    },
+    "time_average_samples": 400,
+    "time_average_second_half": {
+     "delta_p_total": 1.599338453393792,
+     "efficiency": 0.5535708475591817,
+     "flow_rate_q": 0.5027477543034875,
+     "mass_relative_imbalance": 1.0780378250323482e-12,
+     "shaft_power": 1.4525039014612853,
+     "torque_z": 0.7262519507306426
+    },
+    "time_average_start": 4.0,
+    "time_steps": 800,
+    "torque_z": 0.7264850556099496,
+    "turbulence_model": "k_omega_sst",
+    "yplus_max": 8.533803149308861,
+    "yplus_mean": 1.116509640624933,
+    "yplus_min": 0.04720181214793988,
+    "parameter_value": 0.25,
+    "urans_steps": 800,
+    "urans_converged_steps": 0,
+    "urans_total_outer_iterations": 32000,
+    "urans_cfl_max": 18.018420735238326,
+    "urans_dt": 0.01
+   },
+   {
+    "case_id": "case-0011",
+    "cd": -0.012447682340673418,
+    "cl": -0.0024375258182915984,
+    "cl_amplitude": 0.027030031971181225,
+    "converged": false,
+    "delta_p_total": 1.5528244861567662,
+    "efficiency": 0.7005489307018666,
+    "elapsed_seconds": 770.019991162,
+    "final_residual": 6.699168313384529e-06,
+    "flow_rate_q": 0.8043964068855769,
+    "force_patch": "blades",
+    "iterations": 32000,
+    "k_residual": 6.699168313384529e-06,
+    "mass_relative_imbalance": 3.086718340704903e-14,
+    "mesh_cells": 9157,
+    "mesh_nodes": 6256,
+    "name": "impeller-urans-0.4",
+    "nut_ratio_max": 78.14892891312822,
+    "nut_ratio_mean": 25.34061247980575,
+    "omega_residual": 3.692798648942823e-13,
+    "outlet_backflow_fraction": 0.12891711229946595,
+    "patch_flows": {
+     "blades": 1.4051260155412137e-16,
+     "inlet": -0.8043964068855769,
+     "outlet": 0.804396406885825
+    },
+    "shaft_power": 1.7830109824548714,
+    "solver": "transient",
+    "state": "completed",
+    "strouhal": 0.499616598783324,
+    "time_average_backflow_fraction": 0.12891711229946595,
+    "time_average_end": 8.0,
+    "time_average_first_half": {
+     "delta_p_total": 1.5516417301357428,
+     "efficiency": 0.6992306433329121,
+     "flow_rate_q": 0.804396406885579,
+     "mass_relative_imbalance": 1.7178254838297235e-14,
+     "shaft_power": 1.7850119190223515,
+     "torque_z": 0.8925059595111757
+    },
+    "time_average_samples": 400,
+    "time_average_second_half": {
+     "delta_p_total": 1.565778746706463,
+     "efficiency": 0.7071867720828454,
+     "flow_rate_q": 0.804396406885579,
+     "mass_relative_imbalance": 4.517444627375903e-14,
+     "shaft_power": 1.7810101200265882,
+     "torque_z": 0.8905050600132941
+    },
+    "time_average_start": 4.0,
+    "time_steps": 800,
+    "torque_z": 0.8915054912274357,
+    "turbulence_model": "k_omega_sst",
+    "yplus_max": 9.506464598002669,
+    "yplus_mean": 1.2602502325145064,
+    "yplus_min": 0.047007385554142876,
+    "parameter_value": 0.4,
+    "urans_steps": 800,
+    "urans_converged_steps": 0,
+    "urans_total_outer_iterations": 32000,
+    "urans_cfl_max": 20.157778135852347,
+    "urans_dt": 0.01
+   },
+   {
+    "case_id": "case-0012",
+    "cd": 0.001691139999426196,
+    "cl": -0.0023033666903303626,
+    "cl_amplitude": 0.00015026892454819674,
+    "converged": false,
+    "delta_p_total": 1.155420272258076,
+    "efficiency": 0.717421173672407,
+    "elapsed_seconds": 54.832567256,
+    "final_residual": 7.798843930742955e-07,
+    "flow_rate_q": 1.10604505946767,
+    "force_patch": "blades",
+    "iterations": 2476,
+    "k_residual": 7.798843930742955e-07,
+    "mass_relative_imbalance": 6.154549163367875e-10,
+    "mesh_cells": 9157,
+    "mesh_nodes": 6256,
+    "name": "impeller-urans-0.55",
+    "nut_ratio_max": 43.294819623105276,
+    "nut_ratio_mean": 19.581555935549737,
+    "omega_residual": 1.673583408221601e-07,
+    "outlet_backflow_fraction": 0.0,
+    "patch_flows": {
+     "blades": 5.981326545168031e-15,
+     "inlet": -1.10604505946767,
+     "outlet": 1.1060450647858058
+    },
+    "shaft_power": 1.781306338086111,
+    "solver": "transient",
+    "state": "completed",
+    "strouhal": null,
+    "time_average_backflow_fraction": 0.0,
+    "time_average_end": 3.0,
+    "time_average_first_half": {
+     "delta_p_total": 1.1523852441478286,
+     "efficiency": 0.7152727561226583,
+     "flow_rate_q": 1.1060450594676723,
+     "mass_relative_imbalance": 1.429465680380598e-09,
+     "shaft_power": 1.781963586593784,
+     "torque_z": 0.890981793296892
+    },
+    "time_average_samples": 151,
+    "time_average_second_half": {
+     "delta_p_total": 1.1584986346723907,
+     "efficiency": 0.7195980941084239,
+     "flow_rate_q": 1.1060450594676718,
+     "mass_relative_imbalance": 1.985558466231874e-10,
+     "shaft_power": 1.7806490897770166,
+     "torque_z": 0.8903245448885083
+    },
+    "time_average_start": 1.5,
+    "time_steps": 300,
+    "torque_z": 0.8906531690430555,
+    "turbulence_model": "k_omega_sst",
+    "yplus_max": 10.430080260024448,
+    "yplus_mean": 1.3807392167211432,
+    "yplus_min": 0.021062413436862274,
+    "parameter_value": 0.55,
+    "urans_steps": 300,
+    "urans_converged_steps": 288,
+    "urans_total_outer_iterations": 2476,
+    "urans_cfl_max": 22.29122434598004,
+    "urans_dt": 0.01
+   },
+   {
+    "case_id": "case-0013",
+    "cd": 5.446908536118042e-05,
+    "cl": -0.0007630803032331396,
+    "cl_amplitude": 0.00014179099139209183,
+    "converged": true,
+    "delta_p_total": 0.8916179616013487,
+    "efficiency": 0.7280971220828077,
+    "elapsed_seconds": 49.127775607,
+    "final_residual": 4.4970083715841727e-07,
+    "flow_rate_q": 1.4076937120497623,
+    "force_patch": "blades",
+    "iterations": 2243,
+    "k_residual": 4.4970083715841727e-07,
+    "mass_relative_imbalance": 1.8199682263094797e-10,
+    "mesh_cells": 9157,
+    "mesh_nodes": 6256,
+    "name": "impeller-urans-0.7",
+    "nut_ratio_max": 47.238957039905245,
+    "nut_ratio_mean": 19.70885218263238,
+    "omega_residual": 9.264404624965965e-08,
+    "outlet_backflow_fraction": 0.25397504456327935,
+    "patch_flows": {
+     "blades": 5.981326545168031e-15,
+     "inlet": -1.4076937120497623,
+     "outlet": 1.4076937103542653
+    },
+    "shaft_power": 1.7238428226531257,
+    "solver": "transient",
+    "state": "completed",
+    "strouhal": 0.7899462784118537,
+    "time_average_backflow_fraction": 0.25397504456327935,
+    "time_average_end": 3.0,
+    "time_average_first_half": {
+     "delta_p_total": 0.8923001393992379,
+     "efficiency": 0.730026870298935,
+     "flow_rate_q": 1.4076937120497635,
+     "mass_relative_imbalance": 7.318577211318786e-10,
+     "shaft_power": 1.720601455367097,
+     "torque_z": 0.8603007276835485
+    },
+    "time_average_samples": 151,
+    "time_average_second_half": {
+     "delta_p_total": 0.8910154188077978,
+     "efficiency": 0.7262395251689037,
+     "flow_rate_q": 1.407693712049764,
+     "mass_relative_imbalance": 3.6796193509822586e-10,
+     "shaft_power": 1.727084190444486,
+     "torque_z": 0.863542095222243
+    },
+    "time_average_start": 1.5,
+    "time_steps": 300,
+    "torque_z": 0.8619214113265629,
+    "turbulence_model": "k_omega_sst",
+    "yplus_max": 11.28387607045282,
+    "yplus_mean": 1.5938433784103492,
+    "yplus_min": 0.421679350953214,
+    "parameter_value": 0.7,
+    "urans_steps": 300,
+    "urans_converged_steps": 300,
+    "urans_total_outer_iterations": 2243,
+    "urans_cfl_max": 24.355180672168807,
+    "urans_dt": 0.01
+   },
+   {
+    "case_id": "case-0014",
+    "cd": 9.714456101880009e-05,
+    "cl": -0.0007684312902061051,
+    "cl_amplitude": 0.00018531665659858663,
+    "converged": true,
+    "delta_p_total": 0.783711697987644,
+    "efficiency": 0.7478231840911809,
+    "elapsed_seconds": 52.085811873,
+    "final_residual": 6.437327464083083e-07,
+    "flow_rate_q": 1.8098919154925537,
+    "force_patch": "blades",
+    "iterations": 2327,
+    "k_residual": 6.437327464083083e-07,
+    "mass_relative_imbalance": 4.683824305258794e-12,
+    "mesh_cells": 9157,
+    "mesh_nodes": 6256,
+    "name": "impeller-urans-0.9",
+    "nut_ratio_max": 42.576269264160075,
+    "nut_ratio_mean": 18.199957186762973,
+    "omega_residual": 1.1638546900683118e-07,
+    "outlet_backflow_fraction": 0.06192513368983948,
+    "patch_flows": {
+     "blades": 5.981326545168031e-15,
+     "inlet": -1.8098919154925537,
+     "outlet": 1.8098919155396187
+    },
+    "shaft_power": 1.8967497885059301,
+    "solver": "transient",
+    "state": "completed",
+    "strouhal": null,
+    "time_average_backflow_fraction": 0.06192513368983948,
+    "time_average_end": 3.0,
+    "time_average_first_half": {
+     "delta_p_total": 0.7829315278139704,
+     "efficiency": 0.7484237486107272,
+     "flow_rate_q": 1.8098919154925541,
+     "mass_relative_imbalance": 6.371520450262713e-10,
+     "shaft_power": 1.8933410988161532,
+     "torque_z": 0.9466705494080766
+    },
+    "time_average_samples": 151,
+    "time_average_second_half": {
+     "delta_p_total": 0.7846049708087093,
+     "efficiency": 0.7473325020315058,
+     "flow_rate_q": 1.8098919154925548,
+     "mass_relative_imbalance": 6.464374346162076e-10,
+     "shaft_power": 1.9001584832210188,
+     "torque_z": 0.9500792416105094
+    },
+    "time_average_start": 1.5,
+    "time_steps": 300,
+    "torque_z": 0.9483748942529651,
+    "turbulence_model": "k_omega_sst",
+    "yplus_max": 12.321571882144585,
+    "yplus_mean": 1.7929982331930416,
+    "yplus_min": 0.0721814126021661,
+    "parameter_value": 0.9,
+    "urans_steps": 300,
+    "urans_converged_steps": 300,
+    "urans_total_outer_iterations": 2327,
+    "urans_cfl_max": 26.9480901750525,
+    "urans_dt": 0.01
+   },
+   {
+    "case_id": "case-0015",
+    "cd": 9.349750729222136e-05,
+    "cl": -0.00045463650815225857,
+    "cl_amplitude": 8.03681821748682e-05,
+    "converged": true,
+    "delta_p_total": 0.6823405249355593,
+    "efficiency": 0.7492532683064186,
+    "elapsed_seconds": 48.085036027,
+    "final_residual": 3.7095376087353465e-07,
+    "flow_rate_q": 2.21209011893534,
+    "force_patch": "blades",
+    "iterations": 2146,
+    "k_residual": 3.7095376087353465e-07,
+    "mass_relative_imbalance": 3.1662186280964644e-11,
+    "mesh_cells": 9157,
+    "mesh_nodes": 6256,
+    "name": "impeller-urans-1.1",
+    "nut_ratio_max": 35.873424443633255,
+    "nut_ratio_mean": 15.897706148574569,
+    "omega_residual": 6.053545306798322e-08,
+    "outlet_backflow_fraction": 0.0,
+    "patch_flows": {
+     "blades": 5.981326545168031e-15,
+     "inlet": -2.21209011893534,
+     "outlet": 2.212090118591701
+    },
+    "shaft_power": 2.014537402513955,
+    "solver": "transient",
+    "state": "completed",
+    "strouhal": null,
+    "time_average_backflow_fraction": 0.0,
+    "time_average_end": 3.0,
+    "time_average_first_half": {
+     "delta_p_total": 0.6821414594971251,
+     "efficiency": 0.7494775784273605,
+     "flow_rate_q": 2.2120901189353446,
+     "mass_relative_imbalance": 2.748690322790121e-10,
+     "shaft_power": 2.0133469308528134,
+     "torque_z": 1.0066734654264067
+    },
+    "time_average_samples": 151,
+    "time_average_second_half": {
+     "delta_p_total": 0.682541922438087,
+     "efficiency": 0.7490317821288317,
+     "flow_rate_q": 2.2120901189353437,
+     "mass_relative_imbalance": 2.115443405642658e-10,
+     "shaft_power": 2.015727874848355,
+     "torque_z": 1.0078639374241776
+    },
+    "time_average_start": 1.5,
+    "time_steps": 300,
+    "torque_z": 1.0072687012569774,
+    "turbulence_model": "k_omega_sst",
+    "yplus_max": 13.374349225713235,
+    "yplus_mean": 1.9449089008695413,
+    "yplus_min": 0.0846855006617962,
+    "parameter_value": 1.1,
+    "urans_steps": 300,
+    "urans_converged_steps": 300,
+    "urans_total_outer_iterations": 2146,
+    "urans_cfl_max": 29.387686347356755,
+    "urans_dt": 0.01
+   },
+   {
+    "case_id": "case-0016",
+    "cd": 0.000738828431271282,
+    "cl": 0.000170730125212905,
+    "cl_amplitude": 6.456760929190929e-05,
+    "converged": true,
+    "delta_p_total": 0.5943971526671776,
+    "efficiency": 0.747547671024441,
+    "elapsed_seconds": 55.462225519,
+    "final_residual": 7.533019743530643e-07,
+    "flow_rate_q": 2.614288322378134,
+    "force_patch": "blades",
+    "iterations": 2379,
+    "k_residual": 7.533019743530643e-07,
+    "mass_relative_imbalance": 1.562859179355081e-10,
+    "mesh_cells": 9157,
+    "mesh_nodes": 6256,
+    "name": "impeller-urans-1.3",
+    "nut_ratio_max": 28.052044910838347,
+    "nut_ratio_mean": 14.16317657245587,
+    "omega_residual": 7.066900334699927e-08,
+    "outlet_backflow_fraction": 0.0,
+    "patch_flows": {
+     "blades": 5.981326545168031e-15,
+     "inlet": -2.614288322378134,
+     "outlet": 2.614288320556226
+    },
+    "shaft_power": 2.078697580507625,
+    "solver": "transient",
+    "state": "completed",
+    "strouhal": null,
+    "time_average_backflow_fraction": 0.0,
+    "time_average_end": 3.0,
+    "time_average_first_half": {
+     "delta_p_total": 0.5938267208895507,
+     "efficiency": 0.7474103061822118,
+     "flow_rate_q": 2.614288322378133,
+     "mass_relative_imbalance": 2.2820331374231598e-10,
+     "shaft_power": 2.077084365972312,
+     "torque_z": 1.038542182986156
+    },
+    "time_average_samples": 151,
+    "time_average_second_half": {
+     "delta_p_total": 0.5949796957600206,
+     "efficiency": 0.747700042817412,
+     "flow_rate_q": 2.614288322378132,
+     "mass_relative_imbalance": 8.436810369159852e-11,
+     "shaft_power": 2.08031079524407,
+     "torque_z": 1.040155397622035
+    },
+    "time_average_start": 1.5,
+    "time_steps": 300,
+    "torque_z": 1.0393487902538125,
+    "turbulence_model": "k_omega_sst",
+    "yplus_max": 14.503996479245561,
+    "yplus_mean": 2.1083010392776407,
+    "yplus_min": 0.10573415286427545,
+    "parameter_value": 1.3,
+    "urans_steps": 300,
+    "urans_converged_steps": 300,
+    "urans_total_outer_iterations": 2379,
+    "urans_cfl_max": 31.66953586117121,
+    "urans_dt": 0.01
+   }
+  ],
+  "comparison_phase9": [
+   {
+    "u_r": 0.25,
+    "phase9_steady": {
+     "q": 0.503,
+     "delta_p_total": 1.667,
+     "efficiency": 0.623,
+     "nut_ratio_max": 897
+    },
+    "phase10_steady": {
+     "q": 0.5027477543034872,
+     "delta_p_total": 1.7305296537118002,
+     "efficiency": 0.6505024817729816,
+     "nut_ratio_max": 138.68288083183296,
+     "final_residual": 0.010200924570057767
+    },
+    "phase10_urans_time_averaged": {
+     "q": 0.5027477543034882,
+     "delta_p_total": 1.5515358318842198,
+     "torque_z": 0.7264850556099496,
+     "shaft_power": 1.4529701112198992,
+     "efficiency": 0.5368528569017016,
+     "nut_ratio_max": 127.71599049137912,
+     "backflow_fraction_mean": 0.4199465240641711
+    }
+   },
+   {
+    "u_r": 0.4,
+    "phase9_steady": {
+     "q": 0.804,
+     "delta_p_total": 1.56,
+     "efficiency": 0.744,
+     "nut_ratio_max": 6750
+    },
+    "phase10_steady": {
+     "q": 0.8043964068855795,
+     "delta_p_total": 1.6067187503340434,
+     "efficiency": 0.756021033572641,
+     "nut_ratio_max": 104.30210155888591,
+     "final_residual": 0.007607330548917887
+    },
+    "phase10_urans_time_averaged": {
+     "q": 0.8043964068855769,
+     "delta_p_total": 1.5528244861567662,
+     "torque_z": 0.8915054912274357,
+     "shaft_power": 1.7830109824548714,
+     "efficiency": 0.7005489307018666,
+     "nut_ratio_max": 78.14892891312822,
+     "backflow_fraction_mean": 0.12891711229946595
+    }
+   },
+   {
+    "u_r": 0.55,
+    "phase9_steady": {
+     "q": 1.106,
+     "delta_p_total": 1.218,
+     "efficiency": 0.737,
+     "nut_ratio_max": 1510
+    },
+    "phase10_steady": {
+     "q": 1.1060450594676718,
+     "delta_p_total": 1.1525232785925053,
+     "efficiency": 0.7265987248400095,
+     "nut_ratio_max": 44.88129242980981,
+     "final_residual": 0.00020023131649372813
+    },
+    "phase10_urans_time_averaged": {
+     "q": 1.10604505946767,
+     "delta_p_total": 1.155420272258076,
+     "torque_z": 0.8906531690430555,
+     "shaft_power": 1.781306338086111,
+     "efficiency": 0.717421173672407,
+     "nut_ratio_max": 43.294819623105276,
+     "backflow_fraction_mean": 0.0
+    }
+   },
+   {
+    "u_r": 0.7,
+    "phase9_steady": {
+     "q": 1.408,
+     "delta_p_total": 0.911,
+     "efficiency": 0.818,
+     "nut_ratio_max": 4088
+    },
+    "phase10_steady": {
+     "q": 1.407693712049763,
+     "delta_p_total": 0.8916879340397983,
+     "efficiency": 0.7329900167793177,
+     "nut_ratio_max": 46.734675078945216,
+     "final_residual": 1.4124086915815047e-05
+    },
+    "phase10_urans_time_averaged": {
+     "q": 1.4076937120497623,
+     "delta_p_total": 0.8916179616013487,
+     "torque_z": 0.8619214113265629,
+     "shaft_power": 1.7238428226531257,
+     "efficiency": 0.7280971220828077,
+     "nut_ratio_max": 47.238957039905245,
+     "backflow_fraction_mean": 0.25397504456327935
+    }
+   },
+   {
+    "u_r": 0.9,
+    "phase9_steady": {
+     "q": 1.81,
+     "delta_p_total": 0.907,
+     "efficiency": 0.849,
+     "nut_ratio_max": 14810
+    },
+    "phase10_steady": {
+     "q": 1.8098919154925541,
+     "delta_p_total": 0.7828486814287422,
+     "efficiency": 0.752674792947327,
+     "nut_ratio_max": 40.541498380485116,
+     "final_residual": 2.089052596554759e-06
+    },
+    "phase10_urans_time_averaged": {
+     "q": 1.8098919154925537,
+     "delta_p_total": 0.783711697987644,
+     "torque_z": 0.9483748942529651,
+     "shaft_power": 1.8967497885059301,
+     "efficiency": 0.7478231840911809,
+     "nut_ratio_max": 42.576269264160075,
+     "backflow_fraction_mean": 0.06192513368983948
+    }
+   },
+   {
+    "u_r": 1.1,
+    "phase9_steady": {
+     "q": 2.212,
+     "delta_p_total": 0.821,
+     "efficiency": 0.831,
+     "nut_ratio_max": 103983
+    },
+    "phase10_steady": {
+     "q": 2.2120901189353437,
+     "delta_p_total": 0.683721443139091,
+     "efficiency": 0.753486463859515,
+     "nut_ratio_max": 33.08022811174707,
+     "final_residual": 1.5839572480815127e-06
+    },
+    "phase10_urans_time_averaged": {
+     "q": 2.21209011893534,
+     "delta_p_total": 0.6823405249355593,
+     "torque_z": 1.0072687012569774,
+     "shaft_power": 2.014537402513955,
+     "efficiency": 0.7492532683064186,
+     "nut_ratio_max": 35.873424443633255,
+     "backflow_fraction_mean": 0.0
+    }
+   },
+   {
+    "u_r": 1.3,
+    "phase9_steady": {
+     "q": null,
+     "delta_p_total": null,
+     "efficiency": null,
+     "nut_ratio_max": null
+    },
+    "phase10_steady": {
+     "q": 2.6142883223781332,
+     "delta_p_total": 0.5965615895181324,
+     "efficiency": 0.7525790980061992,
+     "nut_ratio_max": 25.103225636948267,
+     "final_residual": 9.744615529937429e-07
+    },
+    "phase10_urans_time_averaged": {
+     "q": 2.614288322378134,
+     "delta_p_total": 0.5943971526671776,
+     "torque_z": 1.0393487902538125,
+     "shaft_power": 2.078697580507625,
+     "efficiency": 0.747547671024441,
+     "nut_ratio_max": 28.052044910838347,
+     "backflow_fraction_mean": 0.0
+    }
+   }
+  ],
+  "figures": [
+   "figures/phase10_urans_performance_curve.png",
+   "figures/phase10_impeller_nut.png",
+   "figures/phase10_impeller_yplus.png"
+  ]
+ },
+ "laminar_regression": {
+  "case_id": "case-0017",
+  "cd": -0.0003085545220834351,
+  "cl": -6.92563898262497e-05,
+  "converged": true,
+  "delta_p_total": 2.07421487640819,
+  "efficiency": 0.5683639746893423,
+  "elapsed_seconds": 24.419443803,
+  "final_residual": 9.923446582989404e-07,
+  "flow_rate_q": 0.5027477543034872,
+  "force_patch": "blades",
+  "iterations": 2209,
+  "k_residual": null,
+  "mass_relative_imbalance": 2.832276103768549e-11,
+  "mesh_cells": 8149,
+  "mesh_nodes": 4336,
+  "name": "impeller-laminar-regression",
+  "nut_ratio_max": null,
+  "nut_ratio_mean": null,
+  "omega_residual": null,
+  "outlet_backflow_fraction": 0.0,
+  "patch_flows": {
+   "blades": 7.551251290927041e-15,
+   "inlet": -0.5027477543034872,
+   "outlet": 0.5027477540929169
+  },
+  "shaft_power": 1.834751879949961,
+  "solver": "steady",
+  "state": "completed",
+  "strouhal": null,
+  "time_average_backflow_fraction": null,
+  "time_average_end": null,
+  "time_average_samples": null,
+  "time_average_start": null,
+  "torque_z": 0.9173759399749805,
+  "turbulence_model": "laminar",
+  "yplus_max": null,
+  "yplus_mean": null,
+  "yplus_min": null
+ },
+ "stdout_lines": 4094,
+ "wall_distance_bvh": [
+  {
+   "segments": 1000,
+   "points": 100000,
+   "nodes": 255,
+   "memory_bytes": 48320,
+   "build_seconds": 0.000181,
+   "bvh_seconds": 0.131309,
+   "brute_seconds": 0.870329,
+   "speedup": 6.63,
+   "max_abs_diff": 0.0,
+   "checksum": 14553.775723
+  },
+  {
+   "segments": 10000,
+   "points": 100000,
+   "nodes": 4095,
+   "memory_bytes": 582080,
+   "build_seconds": 0.002582,
+   "bvh_seconds": 0.602177,
+   "brute_seconds": 7.950414,
+   "speedup": 13.2,
+   "max_abs_diff": 0.0,
+   "checksum": 13984.423828
+  },
+  {
+   "segments": 50000,
+   "points": 20000,
+   "nodes": 16383,
+   "memory_bytes": 2648512,
+   "build_seconds": 0.0109,
+   "bvh_seconds": 0.443588,
+   "brute_seconds": 7.992267,
+   "speedup": 18.02,
+   "max_abs_diff": 0.0,
+   "checksum": 2773.508412
+  }
+ ],
+ "gates": {
+  "flatplate_cf_mean_le_5pct": {
+   "pass": true,
+   "detail": "mean -0.52%"
+  },
+  "flatplate_cf_max_le_5pct": {
+   "pass": true,
+   "detail": "max 2.33%"
+  },
+  "flatplate_log_slope_2.44_pm_0.15": {
+   "pass": false,
+   "detail": "slope 3.023 vs 2.439, intercept 2.038 vs 5.0"
+  },
+  "backstep_reattachment_found": {
+   "pass": true,
+   "detail": "xr/H=5.97208754143879"
+  },
+  "backstep_xr_within_15pct_exp": {
+   "pass": true,
+   "detail": "xr/H=5.972 vs exp 6.26 (-4.6%)"
+  },
+  "steady_nut_no_spike": {
+   "pass": true,
+   "detail": "max mu_t/mu over sweep = 139"
+  },
+  "urans_dp_strictly_decreasing": {
+   "pass": false,
+   "detail": "dP(Q)=[1.5515, 1.5528, 1.1554, 0.8916, 0.7837, 0.6823, 0.5944]"
+  },
+  "urans_eta_single_interior_peak": {
+   "pass": true,
+   "detail": "eta(Q)=[0.5369, 0.7005, 0.7174, 0.7281, 0.7478, 0.7493, 0.7475] BEP index 5"
+  },
+  "urans_mass_conservation": {
+   "pass": true,
+   "detail": "max mass imbalance 6.15e-10"
+  },
+  "urans_nut_no_spike": {
+   "pass": true,
+   "detail": "max mu_t/mu = 128"
+  },
+  "urans_half_window_eta_diff_le_0.02": {
+   "pass": false,
+   "detail": "max |eta_half1-eta_half2| = 0.0274"
+  },
+  "urans_snapshot_turbulence_fields": {
+   "pass": true,
+   "detail": "step_0300.vtu fields ['k', 'nut', 'omega', 'p', 'u', 'v', 'velocity']"
+  },
+  "laminar_regression_eta": {
+   "pass": true,
+   "detail": "eta=0.5684 vs Phase 8 0.568, res=9.92e-07"
+  },
+  "bvh_exact_vs_brute": {
+   "pass": true,
+   "detail": "max diff 0.0e+00"
+  },
+  "blade_yplus_mean_le_2.2": {
+   "pass": true,
+   "detail": "y+ mean range 1.05..2.10, max 14.29 (gate threshold 2.2 in script; u_r=1.30 point added)"
+  }
+ }
+}

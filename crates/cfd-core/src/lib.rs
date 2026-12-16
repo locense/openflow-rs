@@ -48,6 +48,7 @@ pub use solve_control::{ProgressCallback, SolveControl, SolveProgress};
 pub use structured::{solve_structured_cavity, StructuredCavityConfig, StructuredCavityResult};
 pub use transient::{
     bdf_coefficients, bdf_coefficients_variable, solve_transient, BdfCoefficients, ForceSample,
-    SnapshotCallback, SnapshotView, StepDiagnostics, TransientConfig, TransientResult,
+    SnapshotCallback, SnapshotView, StepDiagnostics, TimeAverageFields, TimeAverageResult,
+    TransientConfig, TransientResult,
 };
-pub use turbulence::{SstConfig, TurbulenceResult, YPlusStats};
+pub use turbulence::{SstConfig, TurbulenceResult, WallDistanceIndex, YPlusStats};

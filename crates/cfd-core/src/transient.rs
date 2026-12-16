@@ -33,6 +33,7 @@ use crate::mesh::{BoundaryCondition, UnstructuredMesh};
 use crate::mrf::MrfConfig;
 use crate::parallel::{abs_sum_par, resolve_threads, with_thread_pool, ParallelContext};
 use crate::postprocess::{backflow_diagnostics, wall_force};
+use crate::simple::InitialField as CellInitialField;
 use crate::simple::{
     assemble_momentum, assemble_pressure_correction, boundary_velocity, cell_imbalance,
     correct_flux, rhie_chow_flux, solve_pressure_correction, BackflowDiagnostics, ChoiCorrection,
@@ -129,6 +130,13 @@ pub struct SnapshotView<'a> {
     pub p: &'a [f64],
     /// Face mass fluxes.
     pub face_flux: &'a [f64],
+    /// Cell-centred turbulent kinetic energy (SST cases, Phase 10
+    /// snapshot export; `None` laminar).
+    pub k: Option<&'a [f64]>,
+    /// Cell-centred specific dissipation (SST cases).
+    pub omega: Option<&'a [f64]>,
+    /// Cell-centred kinematic eddy viscosity (SST cases).
+    pub nut: Option<&'a [f64]>,
 }
 
 /// Snapshot callback supplied by the driver (CLI/MCP persistence layer).
@@ -174,6 +182,11 @@ pub struct TransientConfig {
     /// Optional spatially varying initial field (overrides uniform value;
     /// used e.g. to seed vortex shedding with an asymmetric perturbation).
     pub initial_field: Option<InitialField>,
+    /// Optional cell-field warm start (Phase 10 URANS sweep
+    /// continuation): initial u/v/p and SST k/omega from a previous
+    /// operating point on the same mesh. Takes precedence over
+    /// `initial_velocity` / `initial_field`.
+    pub initial_fields: Option<CellInitialField>,
     /// Time-integration scheme (default BDF2, first step BDF1).
     pub time_scheme: TimeScheme,
     /// Fixed time step dt.
@@ -185,6 +198,10 @@ pub struct TransientConfig {
     /// Snapshots are taken at t=0, every interval (rounded to whole
     /// steps) and at the final step.
     pub snapshot_interval: Option<f64>,
+    /// URANS time-averaging window start [s] (Phase 10): average
+    /// fields over `[time_average_start, end_time]`, step-overlap
+    /// weighted. `None` disables averaging.
+    pub time_average_start: Option<f64>,
     /// Wall patch whose force history is recorded every step. `None`
     /// records the first wall patch (no history when there is none).
     pub force_patch: Option<String>,
@@ -239,10 +256,12 @@ impl Default for TransientConfig {
             inlet_profiles: Vec::new(),
             initial_velocity: [0.0, 0.0],
             initial_field: None,
+            initial_fields: None,
             time_scheme: TimeScheme::Bdf2,
             time_step: 0.01,
             end_time: 1.0,
             snapshot_interval: None,
+            time_average_start: None,
             force_patch: None,
             mrf: None,
             turbulence: None,
@@ -285,6 +304,7 @@ impl TransientConfig {
             time_step,
             end_time,
             snapshot_interval: case.snapshot_interval,
+            time_average_start: case.time_average_start,
             force_patch: case.force_patch.clone(),
             num_threads: case.num_threads.unwrap_or(0),
             adaptive_dt: case.adaptive_dt,
@@ -357,6 +377,14 @@ impl TransientConfig {
             if !(interval.is_finite() && interval > 0.0) {
                 return Err(CoreError::Numerical(format!(
                     "transient config: snapshot_interval must be finite and > 0, got {interval}"
+                )));
+            }
+        }
+        if let Some(start) = self.time_average_start {
+            if !(start.is_finite() && start >= 0.0 && start < self.end_time) {
+                return Err(CoreError::Numerical(format!(
+                    "transient config: time_average_start must be finite, >= 0 and < end_time ({}), got {start}",
+                    self.end_time
                 )));
             }
         }
@@ -465,6 +493,173 @@ pub struct StepDiagnostics {
     pub backflow: BackflowDiagnostics,
 }
 
+/// Time-averaged fields over one averaging (sub-)window (Phase 10).
+#[derive(Debug, Clone)]
+pub struct TimeAverageFields {
+    /// Total time weight accumulated [s].
+    pub weight: f64,
+    /// Contributing time steps.
+    pub samples: usize,
+    /// Mean cell-centred x-velocity.
+    pub u: Vec<f64>,
+    /// Mean cell-centred y-velocity.
+    pub v: Vec<f64>,
+    /// Mean cell-centred pressure.
+    pub p: Vec<f64>,
+    /// Mean face mass fluxes.
+    pub face_flux: Vec<f64>,
+    /// Mean turbulent kinetic energy (SST cases).
+    pub k: Option<Vec<f64>>,
+    /// Mean specific dissipation (SST cases).
+    pub omega: Option<Vec<f64>>,
+    /// Mean kinematic eddy viscosity (SST cases).
+    pub nut: Option<Vec<f64>>,
+}
+
+/// URANS time-average bundle (Phase 10): full-window mean fields
+/// plus first/second-half means so statistical convergence of
+/// integral metrics can be checked without re-running.
+#[derive(Debug, Clone)]
+pub struct TimeAverageResult {
+    /// Averaging window start [s].
+    pub start: f64,
+    /// Averaging window end [s] (= end_time).
+    pub end: f64,
+    /// Window midpoint separating the half means [s].
+    pub midpoint: f64,
+    /// Contributing time steps in the full window.
+    pub samples: usize,
+    /// Total time weight [s] (= end - start up to round-off).
+    pub weight: f64,
+    /// Time-weighted mean outlet backflow face fraction.
+    pub backflow_fraction_mean: f64,
+    /// Full-window mean fields.
+    pub mean: TimeAverageFields,
+    /// First-half mean fields (`None` if no step fell in the half).
+    pub first_half: Option<TimeAverageFields>,
+    /// Second-half mean fields (`None` if no step fell in the half).
+    pub second_half: Option<TimeAverageFields>,
+}
+
+/// Accumulator for one averaging (sub-)window.
+struct AverageAccumulator {
+    weight: f64,
+    samples: usize,
+    u: Vec<f64>,
+    v: Vec<f64>,
+    p: Vec<f64>,
+    face_flux: Vec<f64>,
+    k: Vec<f64>,
+    omega: Vec<f64>,
+    nut: Vec<f64>,
+    turbulent: bool,
+}
+
+impl AverageAccumulator {
+    fn new(n_cells: usize, n_faces: usize, turbulent: bool) -> Self {
+        Self {
+            weight: 0.0,
+            samples: 0,
+            u: vec![0.0; n_cells],
+            v: vec![0.0; n_cells],
+            p: vec![0.0; n_cells],
+            face_flux: vec![0.0; n_faces],
+            k: if turbulent {
+                vec![0.0; n_cells]
+            } else {
+                Vec::new()
+            },
+            omega: if turbulent {
+                vec![0.0; n_cells]
+            } else {
+                Vec::new()
+            },
+            nut: if turbulent {
+                vec![0.0; n_cells]
+            } else {
+                Vec::new()
+            },
+            turbulent,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        weight: f64,
+        u: &[f64],
+        v: &[f64],
+        p: &[f64],
+        face_flux: &[f64],
+        turbulence: Option<(&[f64], &[f64], &[f64])>,
+    ) {
+        if weight <= 0.0 {
+            return;
+        }
+        self.weight += weight;
+        self.samples += 1;
+        for (acc, value) in self.u.iter_mut().zip(u.iter()) {
+            *acc += weight * value;
+        }
+        for (acc, value) in self.v.iter_mut().zip(v.iter()) {
+            *acc += weight * value;
+        }
+        for (acc, value) in self.p.iter_mut().zip(p.iter()) {
+            *acc += weight * value;
+        }
+        for (acc, value) in self.face_flux.iter_mut().zip(face_flux.iter()) {
+            *acc += weight * value;
+        }
+        if let (true, Some((k, omega, nut))) = (self.turbulent, turbulence) {
+            for (acc, value) in self.k.iter_mut().zip(k.iter()) {
+                *acc += weight * value;
+            }
+            for (acc, value) in self.omega.iter_mut().zip(omega.iter()) {
+                *acc += weight * value;
+            }
+            for (acc, value) in self.nut.iter_mut().zip(nut.iter()) {
+                *acc += weight * value;
+            }
+        }
+    }
+
+    fn finish(self) -> Option<TimeAverageFields> {
+        if self.weight <= 0.0 {
+            return None;
+        }
+        let inv = 1.0 / self.weight;
+        let scale = |field: Vec<f64>| {
+            field
+                .into_iter()
+                .map(|value| value * inv)
+                .collect::<Vec<_>>()
+        };
+        Some(TimeAverageFields {
+            weight: self.weight,
+            samples: self.samples,
+            u: scale(self.u),
+            v: scale(self.v),
+            p: scale(self.p),
+            face_flux: scale(self.face_flux),
+            k: if self.turbulent {
+                Some(scale(self.k))
+            } else {
+                None
+            },
+            omega: if self.turbulent {
+                Some(scale(self.omega))
+            } else {
+                None
+            },
+            nut: if self.turbulent {
+                Some(scale(self.nut))
+            } else {
+                None
+            },
+        })
+    }
+}
+
 /// Result of a transient solve.
 #[derive(Debug, Clone)]
 pub struct TransientResult {
@@ -529,6 +724,9 @@ pub struct TransientResult {
     pub dt_max: f64,
     /// Final k-omega SST fields/diagnostics (`None` laminar).
     pub turbulence: Option<TurbulenceResult>,
+    /// URANS time-average bundle (Phase 10; `None` unless
+    /// `time_average_start` was configured).
+    pub time_average: Option<TimeAverageResult>,
 }
 
 /// `delta_f = F_f - rho * interp(u)_f . Sf` per face (Choi correction
@@ -684,8 +882,12 @@ fn solve_transient_inner(
     };
 
     let mut ws = Workspace::new(mesh, par)?;
+    let initial_turbulence = config
+        .initial_fields
+        .as_ref()
+        .and_then(|field| field.turbulence.as_ref());
     let mut sst_state = match config.turbulence {
-        Some(sst) => Some(SstState::new(mesh, &steady, sst, &par, None)?),
+        Some(sst) => Some(SstState::new(mesh, &steady, sst, &par, initial_turbulence)?),
         None => None,
     };
     let mut u = vec![config.initial_velocity[0]; n];
@@ -698,6 +900,30 @@ fn solve_transient_inner(
         }
     }
     let mut p = vec![0.0; n];
+    if let Some(field) = &config.initial_fields {
+        if field.u.len() != n || field.v.len() != n || field.p.len() != n {
+            return Err(CoreError::Numerical(format!(
+                "initial field has {}/{}/{} cells, mesh has {n}",
+                field.u.len(),
+                field.v.len(),
+                field.p.len()
+            )));
+        }
+        if field
+            .u
+            .iter()
+            .chain(field.v.iter())
+            .chain(field.p.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(CoreError::Numerical(
+                "initial field contains non-finite values".to_owned(),
+            ));
+        }
+        u.copy_from_slice(&field.u);
+        v.copy_from_slice(&field.v);
+        p.copy_from_slice(&field.p);
+    }
     // Old time levels (n and n-1) and their flux deltas.
     let mut u_old = u.clone();
     let mut v_old = v.clone();
@@ -742,6 +968,14 @@ fn solve_transient_inner(
         &par,
     );
     let mut cfl_sums = vec![0.0; n];
+    // URANS time averaging (Phase 10): full window + half windows.
+    let average_start = config.time_average_start;
+    let average_midpoint = average_start.map(|start| 0.5 * (start + config.end_time));
+    let turbulent = sst_state.is_some();
+    let mut average_full = AverageAccumulator::new(n, mesh.n_faces(), turbulent);
+    let mut average_first = AverageAccumulator::new(n, mesh.n_faces(), turbulent);
+    let mut average_second = AverageAccumulator::new(n, mesh.n_faces(), turbulent);
+    let mut average_backflow_weighted = 0.0_f64;
 
     let effective_correctors = if mesh.max_non_orthogonality_deg() > 10.0 {
         config.non_orthogonal_correctors.max(2)
@@ -788,6 +1022,9 @@ fn solve_transient_inner(
             v: &v,
             p: &p,
             face_flux: &face_flux,
+            k: sst_state.as_ref().map(|state| state.k.as_slice()),
+            omega: sst_state.as_ref().map(|state| state.omega.as_slice()),
+            nut: sst_state.as_ref().map(|state| state.nut.as_slice()),
         })?;
         snapshots_taken += 1;
     }
@@ -1073,6 +1310,33 @@ fn solve_transient_inner(
             fraction: Some((time / config.end_time).min(1.0)),
         });
 
+        // URANS averaging: weight = overlap of [time_current, time]
+        // with the averaging window (split at the midpoint for the
+        // half means). End-of-step fields, rectangle rule in time.
+        if let (Some(start), Some(midpoint)) = (average_start, average_midpoint) {
+            let overlap =
+                |lo: f64, hi: f64| -> f64 { (time.min(hi) - time_current.max(lo)).max(0.0) };
+            let w_full = overlap(start, config.end_time);
+            if w_full > 0.0 {
+                if let Some(state) = &mut sst_state {
+                    state.refresh(mesh, &steady, &ws, &u, &v);
+                }
+                let turbulence_fields = sst_state.as_ref().map(|state| {
+                    (
+                        state.k.as_slice(),
+                        state.omega.as_slice(),
+                        state.nut.as_slice(),
+                    )
+                });
+                average_full.add(w_full, &u, &v, &p, &face_flux, turbulence_fields);
+                average_backflow_weighted += w_full * backflow.backflow_fraction;
+                let w_first = overlap(start, midpoint);
+                average_first.add(w_first, &u, &v, &p, &face_flux, turbulence_fields);
+                let w_second = overlap(midpoint, config.end_time);
+                average_second.add(w_second, &u, &v, &p, &face_flux, turbulence_fields);
+            }
+        }
+
         let is_final = time >= config.end_time - 1.0e-12 * config.end_time.max(1.0);
         if let (Some(every), Some(callback)) = (snapshot_every, snapshot) {
             let due = if config.adaptive_dt || config.dt_sequence.is_some() {
@@ -1086,6 +1350,9 @@ fn solve_transient_inner(
                         next_snapshot_time += config.snapshot_interval.unwrap_or(f64::INFINITY);
                     }
                 }
+                if let Some(state) = &mut sst_state {
+                    state.refresh(mesh, &steady, &ws, &u, &v);
+                }
                 callback(SnapshotView {
                     step,
                     time,
@@ -1093,6 +1360,9 @@ fn solve_transient_inner(
                     v: &v,
                     p: &p,
                     face_flux: &face_flux,
+                    k: sst_state.as_ref().map(|state| state.k.as_slice()),
+                    omega: sst_state.as_ref().map(|state| state.omega.as_slice()),
+                    nut: sst_state.as_ref().map(|state| state.nut.as_slice()),
                 })?;
                 snapshots_taken += 1;
             }
@@ -1147,6 +1417,28 @@ fn solve_transient_inner(
         }
         None => None,
     };
+    let time_average = match (average_start, average_midpoint) {
+        (Some(start), Some(midpoint)) => {
+            let samples = average_full.samples;
+            let weight = average_full.weight;
+            average_full.finish().map(|mean| TimeAverageResult {
+                start,
+                end: config.end_time,
+                midpoint,
+                samples,
+                weight,
+                backflow_fraction_mean: if weight > 0.0 {
+                    average_backflow_weighted / weight
+                } else {
+                    0.0
+                },
+                mean,
+                first_half: average_first.finish(),
+                second_half: average_second.finish(),
+            })
+        }
+        _ => None,
+    };
     Ok(TransientResult {
         u,
         v,
@@ -1174,6 +1466,7 @@ fn solve_transient_inner(
         amg_memory_bytes: ws.amg.as_ref().map(|amg| amg.memory_bytes()).unwrap_or(0),
         amg_builds: ws.amg_builds,
         amg_build_seconds: ws.amg_build_seconds,
+        time_average,
         adaptive_dt: config.adaptive_dt,
         dt_min: if dt_min_taken.is_finite() {
             dt_min_taken
@@ -1296,6 +1589,80 @@ mod tests {
         let mass = crate::postprocess::mass_balance(&mesh, &result.face_flux);
         assert!(mass.relative_imbalance < 1.0e-3, "{mass:?}");
         assert!(result.u.iter().all(|value| value.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn time_average_window_and_sst_snapshot_fields() -> CoreResult<()> {
+        let mesh = channel_mesh(24, 12)?;
+        let seen_turbulence = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen_turbulence);
+        let callback: SnapshotCallback = Arc::new(move |view| {
+            if let (Some(k), Some(omega), Some(nut)) = (view.k, view.omega, view.nut) {
+                assert_eq!(k.len(), view.u.len());
+                assert!(k
+                    .iter()
+                    .chain(omega.iter())
+                    .chain(nut.iter())
+                    .all(|v| v.is_finite()));
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        let config = TransientConfig {
+            viscosity: 1.0e-4,
+            time_step: 0.05,
+            end_time: 1.0,
+            snapshot_interval: Some(0.25),
+            // Window [0.55, 1.0] starts mid-step: overlap weighting
+            // must still give total weight 0.45.
+            time_average_start: Some(0.55),
+            outer_iterations: 30,
+            residual_tolerance: 1.0e-5,
+            initial_velocity: [1.0, 0.0],
+            turbulence: Some(crate::turbulence::SstConfig {
+                intensity: 0.05,
+                viscosity_ratio: 10.0,
+                inlet_velocity_scale: 1.0,
+                under_relaxation: 0.8,
+            }),
+            ..TransientConfig::default()
+        };
+        let result = solve_transient(&mesh, &config, &SolveControl::new(), Some(&callback))?;
+        assert!(seen_turbulence.load(Ordering::SeqCst) >= 5);
+        let avg = result
+            .time_average
+            .as_ref()
+            .ok_or_else(|| CoreError::Numerical("time average missing".to_owned()))?;
+        assert!((avg.weight - 0.45).abs() < 1.0e-12, "weight {}", avg.weight);
+        assert_eq!(avg.samples, 9);
+        assert!((avg.midpoint - 0.775).abs() < 1.0e-12);
+        let first = avg
+            .first_half
+            .as_ref()
+            .ok_or_else(|| CoreError::Numerical("first half missing".to_owned()))?;
+        let second = avg
+            .second_half
+            .as_ref()
+            .ok_or_else(|| CoreError::Numerical("second half missing".to_owned()))?;
+        assert!((first.weight - 0.225).abs() < 1.0e-12);
+        assert!((second.weight - 0.225).abs() < 1.0e-12);
+        // Full mean is the weight-blend of the half means.
+        for i in 0..mesh.n_cells() {
+            let blend = 0.5 * (first.u[i] + second.u[i]);
+            assert!((avg.mean.u[i] - blend).abs() < 1.0e-12);
+        }
+        assert!(avg.mean.k.is_some() && avg.mean.omega.is_some() && avg.mean.nut.is_some());
+        assert!(avg.mean.u.iter().all(|value| value.is_finite()));
+        // Mean mass flux stays conservative.
+        let mass = crate::postprocess::mass_balance(&mesh, &avg.mean.face_flux);
+        assert!(mass.relative_imbalance < 1.0e-3, "{mass:?}");
+        // Invalid window rejected.
+        let bad = TransientConfig {
+            time_average_start: Some(1.0),
+            ..config.clone()
+        };
+        assert!(solve_transient(&mesh, &bad, &SolveControl::new(), None).is_err());
         Ok(())
     }
 

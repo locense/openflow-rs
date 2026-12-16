@@ -123,6 +123,17 @@ pub struct MeshParameters {
     /// `false` forces radial straight blades (beta2 = 90 deg) unless
     /// an explicit angle is given.
     pub backward_curved: Option<bool>,
+    /// Blade boundary-layer first-cell height (impeller template,
+    /// Phase 10): when set, a Gmsh BoundaryLayer field refines
+    /// anisotropically normal to the blade curves so the near-wall
+    /// y+ is controllable at high Re. Default off (Phase 5-9 mesh).
+    pub boundary_layer_first_height: Option<f64>,
+    /// Boundary-layer normal growth ratio (default 1.2, range
+    /// [1.0, 1.5]); only used with `boundary_layer_first_height`.
+    pub boundary_layer_ratio: Option<f64>,
+    /// Boundary-layer layer count (default 12, range [1, 40]); total
+    /// thickness is the geometric sum of the layer heights.
+    pub boundary_layer_layers: Option<u64>,
     /// Gmsh `.geo` script text (custom_geo template).
     pub geo_script: Option<String>,
     /// Path to an existing `.geo` file (custom_geo template).
@@ -279,6 +290,37 @@ pub fn validate_impeller_parameters(parameters: &MeshParameters) -> McpResult<()
         return Err(invalid(format!(
             "blade_thickness {thickness} does not fit the blade pitch              {pitch_at_eye:.3} at the eye radius for {blades} blades"
         )));
+    }
+    if let Some(first_height) = parameters.boundary_layer_first_height {
+        if !(first_height.is_finite() && first_height > 0.0) {
+            return Err(invalid(format!(
+                "boundary_layer_first_height must be finite and > 0, got {first_height}"
+            )));
+        }
+        let ratio = parameters.boundary_layer_ratio.unwrap_or(1.2);
+        if !(ratio.is_finite() && (1.0..=1.5).contains(&ratio)) {
+            return Err(invalid(format!(
+                "boundary_layer_ratio must be in [1.0, 1.5], got {ratio}"
+            )));
+        }
+        let layers = parameters.boundary_layer_layers.unwrap_or(12);
+        if !(1..=40).contains(&layers) {
+            return Err(invalid(format!(
+                "boundary_layer_layers must be in [1, 40], got {layers}"
+            )));
+        }
+        let thickness_total = if ratio > 1.0 {
+            first_height * (ratio.powi(layers as i32) - 1.0) / (ratio - 1.0)
+        } else {
+            first_height * layers as f64
+        };
+        // The layer stack must fit inside one blade pitch at the eye
+        // (two blade sides share the passage) with margin.
+        if 2.0 * thickness_total >= pitch_at_eye - thickness {
+            return Err(invalid(format!(
+                "boundary layer total thickness {thickness_total:.4} does not fit the blade passage at the eye (pitch {pitch_at_eye:.3}, blade thickness {thickness})"
+            )));
+        }
     }
     if !(10.0..=90.0).contains(&beta2) {
         return Err(invalid(format!(
@@ -633,6 +675,7 @@ def impeller():
         else:
             stator_surfaces.append(tag)
     inlet, outlet, blade_curves, interface = [], [], [], []
+    blade_curve_r = {}
     for dim, tag in gmsh.model.getEntities(1):
         lo, hi = gmsh.model.getParametrizationBounds(dim, tag)
         pts = [
@@ -650,6 +693,7 @@ def impeller():
             interface.append(tag)
         else:
             blade_curves.append(tag)
+            blade_curve_r[tag] = r_mean
     if (not inlet or not outlet or not blade_curves or not interface
             or not rotor_surfaces or not stator_surfaces):
         fail("mesh_generation_failed",
@@ -659,8 +703,44 @@ def impeller():
     gmsh.model.addPhysicalGroup(1, blade_curves, name="blades")
     gmsh.model.addPhysicalGroup(2, rotor_surfaces, name="rotor")
     gmsh.model.addPhysicalGroup(2, stator_surfaces, name="stator")
-    gmsh.option.setNumber("Mesh.CharacteristicLengthMin", size * 0.5)
-    gmsh.option.setNumber("Mesh.CharacteristicLengthMax", size * 1.25)
+    bl_first = P.get("boundary_layer_first_height")
+    if bl_first is not None:
+        # Anisotropic blade boundary-layer refinement (Phase 10):
+        # Gmsh BoundaryLayer field on the blade curves; first-cell
+        # normal height hwall_n, geometric growth ratio, total
+        # thickness = geometric sum over the requested layers.
+        bl_first = float(bl_first)
+        bl_ratio = float(param("boundary_layer_ratio", 1.2))
+        bl_layers = int(param("boundary_layer_layers", 12))
+        if bl_ratio > 1.0:
+            bl_thickness = bl_first * (bl_ratio ** bl_layers - 1.0) / (bl_ratio - 1.0)
+        else:
+            bl_thickness = bl_first * bl_layers
+        field = gmsh.model.mesh.field.add("BoundaryLayer")
+        # Exclude the blade-root segments next to the eye circle:
+        # the boundary-layer fan at the sharp root/inlet corner
+        # produces degenerate cells (measured max non-orthogonality
+        # 89 deg / Sf.d <= 0 with them, 74 deg at the rotor/stator
+        # interface without). The root strip keeps the background
+        # size; its y+ is reported with the rest of the blade.
+        bl_curves = [t for t in blade_curves if blade_curve_r[t] > ri + 0.05]
+        gmsh.model.mesh.field.setNumbers(field, "CurvesList", bl_curves)
+        gmsh.model.mesh.field.setNumber(field, "hwall_n", bl_first)
+        gmsh.model.mesh.field.setNumber(field, "hfar", size)
+        gmsh.model.mesh.field.setNumber(field, "thickness", bl_thickness)
+        gmsh.model.mesh.field.setNumber(field, "ratio", bl_ratio)
+        gmsh.model.mesh.field.setNumber(field, "Quads", 1)
+        gmsh.model.mesh.field.setNumber(field, "AnisoMax", 1000.0)
+        gmsh.model.mesh.field.setAsBoundaryLayer(field)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+        gmsh.option.setNumber("Mesh.Algorithm", 6)
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMin", bl_first * 0.5)
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", size * 1.25)
+    else:
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMin", size * 0.5)
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", size * 1.25)
 
 def custom_geo():
     geo_path = P.get("geo_path")
@@ -770,6 +850,49 @@ mod tests {
             MeshParameters {
                 blades: Some(24),
                 blade_thickness: Some(0.2),
+                ..MeshParameters::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    validate_impeller_parameters(&bad),
+                    Err(McpError::InvalidConfig(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn impeller_boundary_layer_validation() {
+        // Sensible high-Re blade layer stack is accepted.
+        let good = MeshParameters {
+            boundary_layer_first_height: Some(0.0016),
+            boundary_layer_ratio: Some(1.2),
+            boundary_layer_layers: Some(12),
+            ..MeshParameters::default()
+        };
+        assert!(validate_impeller_parameters(&good).is_ok());
+        for bad in [
+            MeshParameters {
+                boundary_layer_first_height: Some(-0.001),
+                ..MeshParameters::default()
+            },
+            MeshParameters {
+                boundary_layer_first_height: Some(0.001),
+                boundary_layer_ratio: Some(2.0),
+                ..MeshParameters::default()
+            },
+            MeshParameters {
+                boundary_layer_first_height: Some(0.001),
+                boundary_layer_layers: Some(100),
+                ..MeshParameters::default()
+            },
+            // Stack thicker than the blade passage at the eye.
+            MeshParameters {
+                boundary_layer_first_height: Some(0.02),
+                boundary_layer_ratio: Some(1.3),
+                boundary_layer_layers: Some(20),
                 ..MeshParameters::default()
             },
         ] {

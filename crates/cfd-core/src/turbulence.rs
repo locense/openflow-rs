@@ -13,10 +13,16 @@
 //!   with `F1`-blended coefficients,
 //! - blending functions `F1`, `F2` from the exact wall distance `d_w`
 //!   (point-to-segment distance to the nearest wall face, precomputed
-//!   once; brute force `O(n_cells * n_wall_faces)`, parallelised),
+//!   once through a BVH spatial index, Phase 10; exact branch and
+//!   bound, bitwise identical to the brute-force scan),
 //! - cross-diffusion source `(1 - F1) * 2 rho sigma_omega2 / omega *
 //!   grad(k) . grad(omega)`,
-//! - production limiter `P_k = min(mu_t S^2, 10 beta* rho k omega)`,
+//! - production limiter `P_k = min(mu_t S^2, 10 beta* rho k omega)`
+//!   in both equations; omega production in the SST-2003 form
+//!   `alpha P_k / (rho nu_t)` (Phase 10: the algebraically
+//!   equivalent-when-unlimited `alpha (omega/k) P_k` form lets omega
+//!   collapse to a degenerate zero fixed point where the Bradshaw
+//!   limiter is active, spiking `nu_t` in low-strain cells),
 //! - Bradshaw eddy-viscosity limiter
 //!   `nu_t = a1 k / max(a1 omega, S F2)`,
 //! - positivity: destruction terms are linearised implicitly into the
@@ -39,6 +45,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::gradient::compute_limiter2_par;
 use crate::linalg::bicgstab_par;
 use crate::mesh::{BoundaryCondition, UnstructuredMesh};
+use crate::mrf::relative_flux;
 use crate::parallel::ParallelContext;
 use crate::simple::{boundary_velocity, SteadyConfig, Workspace};
 
@@ -62,8 +69,9 @@ pub const SIGMA_OMEGA2: f64 = 0.856;
 pub const BETA1: f64 = 0.075;
 /// Outer set: beta2.
 pub const BETA2: f64 = 0.0828;
-/// Inner set: alpha1.
-pub const ALPHA1: f64 = 0.553;
+/// Inner set: alpha1 (gamma1). Menter-Kuntz-Langtry (2003)
+/// redefined the 1994 value 0.553 to exactly 5/9.
+pub const ALPHA1: f64 = 5.0 / 9.0;
 /// Outer set: alpha2.
 pub const ALPHA2: f64 = 0.44;
 /// Production limiter constant `c1` in `P_k <= c1 beta* rho k omega`.
@@ -201,13 +209,210 @@ fn wall_segments(mesh: &UnstructuredMesh, config: &SteadyConfig) -> Vec<[[f64; 2
     segments
 }
 
+/// One BVH node over wall segments (Phase 10 spatial index).
+#[derive(Debug, Clone, Copy)]
+struct BvhNode {
+    /// Axis-aligned bounding box `[min_x, min_y, max_x, max_y]`.
+    bbox: [f64; 4],
+    /// Left child node index (`usize::MAX` for a leaf).
+    left: usize,
+    /// Right child node index (`usize::MAX` for a leaf).
+    right: usize,
+    /// Leaf segment range start in the reordered segment array.
+    start: usize,
+    /// Leaf segment range end (exclusive).
+    end: usize,
+}
+
+/// Bounding-volume hierarchy over wall segments for exact
+/// nearest-segment queries (Phase 10). Branch and bound: a node is
+/// pruned only when the point-to-AABB distance exceeds the best exact
+/// point-to-segment distance found so far, so the result is the exact
+/// minimum (bitwise the same `f64` as the brute-force scan, which
+/// takes the minimum of the same per-segment values). Build is a
+/// top-down median split on segment centroids along the longest
+/// centroid axis; leaves hold at most 8 segments.
+#[derive(Debug, Clone)]
+pub struct WallDistanceIndex {
+    /// Segments reordered by the BVH build.
+    segments: Vec<[[f64; 2]; 2]>,
+    /// BVH nodes (node 0 is the root).
+    nodes: Vec<BvhNode>,
+}
+
+impl WallDistanceIndex {
+    /// Build the index over `segments` (must be non-empty for queries
+    /// to be meaningful; an empty index returns `f64::INFINITY`).
+    pub fn new(mut segments: Vec<[[f64; 2]; 2]>) -> Self {
+        let mut nodes = Vec::new();
+        if !segments.is_empty() {
+            let end = segments.len();
+            Self::build(&mut segments, 0, end, &mut nodes);
+        }
+        Self { segments, nodes }
+    }
+
+    fn build(
+        segments: &mut [[[f64; 2]; 2]],
+        start: usize,
+        end: usize,
+        nodes: &mut Vec<BvhNode>,
+    ) -> usize {
+        let mut bbox = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut centroid_box = bbox;
+        for segment in &segments[start..end] {
+            for point in segment {
+                bbox[0] = bbox[0].min(point[0]);
+                bbox[1] = bbox[1].min(point[1]);
+                bbox[2] = bbox[2].max(point[0]);
+                bbox[3] = bbox[3].max(point[1]);
+            }
+            let centroid = [
+                0.5 * (segment[0][0] + segment[1][0]),
+                0.5 * (segment[0][1] + segment[1][1]),
+            ];
+            centroid_box[0] = centroid_box[0].min(centroid[0]);
+            centroid_box[1] = centroid_box[1].min(centroid[1]);
+            centroid_box[2] = centroid_box[2].max(centroid[0]);
+            centroid_box[3] = centroid_box[3].max(centroid[1]);
+        }
+        let index = nodes.len();
+        nodes.push(BvhNode {
+            bbox,
+            left: usize::MAX,
+            right: usize::MAX,
+            start,
+            end,
+        });
+        const LEAF_SIZE: usize = 8;
+        if end - start > LEAF_SIZE {
+            let extent_x = centroid_box[2] - centroid_box[0];
+            let extent_y = centroid_box[3] - centroid_box[1];
+            if extent_x > 0.0 || extent_y > 0.0 {
+                let axis = if extent_x >= extent_y { 0 } else { 1 };
+                let mid = start + (end - start) / 2;
+                segments[start..end].select_nth_unstable_by(mid - start, |a, b| {
+                    let ca = 0.5 * (a[0][axis] + a[1][axis]);
+                    let cb = 0.5 * (b[0][axis] + b[1][axis]);
+                    ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let left = Self::build(segments, start, mid, nodes);
+                let right = Self::build(segments, mid, end, nodes);
+                nodes[index].left = left;
+                nodes[index].right = right;
+            }
+        }
+        index
+    }
+
+    /// Number of indexed segments.
+    pub fn n_segments(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Number of BVH nodes.
+    pub fn n_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Heap footprint estimate [bytes] (segments + nodes).
+    pub fn memory_bytes(&self) -> usize {
+        self.segments.len() * std::mem::size_of::<[[f64; 2]; 2]>()
+            + self.nodes.len() * std::mem::size_of::<BvhNode>()
+    }
+
+    /// Exact distance from `point` to the nearest indexed segment.
+    pub fn nearest_distance(&self, point: [f64; 2]) -> f64 {
+        if self.nodes.is_empty() {
+            return f64::INFINITY;
+        }
+        let mut best = f64::INFINITY;
+        // Fixed-size traversal stack: tree depth is O(log n), far
+        // below this bound for any mesh that fits in memory.
+        let mut stack = [0_usize; 128];
+        let mut depth = 1_usize;
+        while depth > 0 {
+            depth -= 1;
+            let node = &self.nodes[stack[depth]];
+            // Point-to-AABB distance (lower bound on segment distance).
+            let dx = (node.bbox[0] - point[0])
+                .max(point[0] - node.bbox[2])
+                .max(0.0);
+            let dy = (node.bbox[1] - point[1])
+                .max(point[1] - node.bbox[3])
+                .max(0.0);
+            if dx * dx + dy * dy > best * best {
+                continue;
+            }
+            if node.left == usize::MAX {
+                for segment in &self.segments[node.start..node.end] {
+                    let d = point_segment_distance(point, segment[0], segment[1]);
+                    if d < best {
+                        best = d;
+                    }
+                }
+            } else if depth + 2 <= stack.len() {
+                stack[depth] = node.left;
+                stack[depth + 1] = node.right;
+                depth += 2;
+            } else {
+                // Unreachable for balanced median-split trees; fall
+                // back to scanning this node's whole range exactly.
+                for segment in &self.segments[node.start..node.end] {
+                    let d = point_segment_distance(point, segment[0], segment[1]);
+                    if d < best {
+                        best = d;
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 /// Exact wall distance `d_w` of every cell centre: minimum
-/// point-to-segment distance to any wall face. Brute force
-/// `O(n_cells * n_wall_faces)` evaluated once before the iteration
-/// loop (parallel over cells); validated meshes keep this at a few
-/// million segment tests, far below one outer iteration's cost
-/// amortised over the solve.
+/// point-to-segment distance to any wall face, evaluated once before
+/// the iteration loop (parallel over cells) through the BVH spatial
+/// index ([`WallDistanceIndex`], Phase 10). The index returns the
+/// exact minimum, bitwise identical to the brute-force scan
+/// ([`wall_distance_brute_force`]).
 pub fn wall_distance(
+    mesh: &UnstructuredMesh,
+    config: &SteadyConfig,
+    par: &ParallelContext,
+) -> CoreResult<Vec<f64>> {
+    let segments = wall_segments(mesh, config);
+    if segments.is_empty() {
+        return Err(CoreError::Numerical(
+            "k-omega SST needs at least one wall patch for the wall distance".to_owned(),
+        ));
+    }
+    let index = WallDistanceIndex::new(segments);
+    let mut distance = vec![0.0; mesh.n_cells()];
+    let eval = |centre: [f64; 2]| -> f64 { index.nearest_distance(centre).max(1.0e-14) };
+    if par.enabled_for(distance.len()) {
+        distance
+            .par_iter_mut()
+            .zip(mesh.cell_centres().par_iter())
+            .with_min_len(1024)
+            .for_each(|(out, centre)| *out = eval(*centre));
+    } else {
+        for (out, centre) in distance.iter_mut().zip(mesh.cell_centres().iter()) {
+            *out = eval(*centre);
+        }
+    }
+    Ok(distance)
+}
+
+/// Brute-force exact wall distance `O(n_cells * n_wall_faces)`, kept
+/// as the reference implementation the BVH index is validated
+/// against (Phase 10) and for small-mesh benchmarking.
+pub fn wall_distance_brute_force(
     mesh: &UnstructuredMesh,
     config: &SteadyConfig,
     par: &ParallelContext,
@@ -649,10 +854,37 @@ fn assemble_scalar(
                 let [pos_on, pos_no] = ws.face_pos[fi];
                 let diag_o = ws.mom_matrix.diag_pos(owner);
                 let diag_n = ws.mom_matrix.diag_pos(nb);
-                ws.mom_matrix.add_at(diag_o, f.max(0.0) + diff);
-                ws.mom_matrix.add_at(pos_on, f.min(0.0) - diff);
-                ws.mom_matrix.add_at(diag_n, (-f).max(0.0) + diff);
-                ws.mom_matrix.add_at(pos_no, (-f).min(0.0) - diff);
+                // MRF: scalar convection uses the relative flux
+                // F_r = F_abs - rho (omega x r_f) . S_f on the
+                // rotating side, exactly as momentum does (Phase 10
+                // fix). The steady rotating-frame transport operator
+                // is (u - omega x r) . grad(phi); using the absolute
+                // flux adds a spurious solid-body-rotation convection
+                // inside the rotor and, at blade walls, a swept-flux
+                // source -F_abs,w * omega_w that can drive omega to
+                // its floor in passage cells (the Phase 9
+                // mu_t/mu = 103,983 spike). Continuity keeps F_abs.
+                let mrf = config.mrf.as_ref();
+                let f_owner = relative_flux(
+                    mrf,
+                    mrf.map(|m| m.cell_rotates(owner)).unwrap_or(false),
+                    config.density,
+                    face.centre,
+                    face.sf,
+                    f,
+                );
+                let f_neigh = relative_flux(
+                    mrf,
+                    mrf.map(|m| m.cell_rotates(nb)).unwrap_or(false),
+                    config.density,
+                    face.centre,
+                    face.sf,
+                    f,
+                );
+                ws.mom_matrix.add_at(diag_o, f_owner.max(0.0) + diff);
+                ws.mom_matrix.add_at(pos_on, f_owner.min(0.0) - diff);
+                ws.mom_matrix.add_at(diag_n, (-f_neigh).max(0.0) + diff);
+                ws.mom_matrix.add_at(pos_no, (-f_neigh).min(0.0) - diff);
                 // Non-orthogonal diffusion correction (explicit).
                 let grad_f = [
                     g * grad[owner][0] + (1.0 - g) * grad[nb][0],
@@ -661,23 +893,47 @@ fn assemble_scalar(
                 let corr = gamma_f * (face.k[0] * grad_f[0] + face.k[1] * grad_f[1]);
                 ws.rhs_u[owner] += corr;
                 ws.rhs_u[nb] -= corr;
-                // Deferred second-order upwind correction (limited).
-                let up = if f >= 0.0 { owner } else { nb };
-                let dx = face.centre[0] - centres[up][0];
-                let dy = face.centre[1] - centres[up][1];
-                // Boundedness: k/omega are positive scalars, so the
-                // reconstructed face value may not undershoot zero
-                // (an unbounded deferred correction at the singular
-                // leading-edge cell otherwise drives k negative every
-                // iteration and the positivity floor leaves a constant
-                // residual plateau).
-                let dphi = (limiter[up] * (grad[up][0] * dx + grad[up][1] * dy)).max(-phi[up]);
-                ws.rhs_u[owner] -= f * dphi;
-                ws.rhs_u[nb] += f * dphi;
+                // Deferred second-order upwind correction (limited),
+                // per side so MRF relative fluxes upwind consistently
+                // (mirrors the momentum assembly).
+                for (cell, flux, sign) in [(owner, f_owner, -1.0), (nb, f_neigh, 1.0)] {
+                    let up = if flux >= 0.0 { owner } else { nb };
+                    let dx = face.centre[0] - centres[up][0];
+                    let dy = face.centre[1] - centres[up][1];
+                    // Boundedness: k/omega are positive scalars, so
+                    // the reconstructed face value may not undershoot
+                    // zero (an unbounded deferred correction at the
+                    // singular leading-edge cell otherwise drives k
+                    // negative every iteration and the positivity
+                    // floor leaves a constant residual plateau).
+                    let dphi = (limiter[up] * (grad[up][0] * dx + grad[up][1] * dy)).max(-phi[up]);
+                    ws.rhs_u[cell] += sign * flux * dphi;
+                }
             }
             None => {
                 let patch = face.patch.unwrap_or(0);
                 let diag_o = ws.mom_matrix.diag_pos(owner);
+                // Convective flux: relative flux in the rotating
+                // zone; exactly zero on a rotating wall (impermeable
+                // solid) even though the continuity flux there is
+                // the absolute swept flux (mirrors momentum).
+                let mrf = config.mrf.as_ref();
+                let rotating_wall = matches!(
+                    mesh.patches()[patch].bc,
+                    BoundaryCondition::RotatingWall { .. }
+                ) || mrf.map(|m| m.patch_rotates(patch)).unwrap_or(false);
+                let f_conv = if rotating_wall {
+                    0.0
+                } else {
+                    relative_flux(
+                        mrf,
+                        mrf.map(|m| m.cell_rotates(owner)).unwrap_or(false),
+                        config.density,
+                        face.centre,
+                        face.sf,
+                        f,
+                    )
+                };
                 match mesh.patches()[patch].bc {
                     BoundaryCondition::Wall { .. }
                     | BoundaryCondition::RotatingWall { .. }
@@ -694,21 +950,21 @@ fn assemble_scalar(
                         ws.mom_matrix.add_at(diag_o, diff);
                         ws.rhs_u[owner] += diff * phi_b
                             + gamma_b * (face.k[0] * grad[owner][0] + face.k[1] * grad[owner][1])
-                            - f * phi_b;
+                            - f_conv * phi_b;
                     }
                     BoundaryCondition::PressureOutlet { .. } => {
-                        if f >= 0.0 {
-                            ws.mom_matrix.add_at(diag_o, f);
+                        if f_conv >= 0.0 {
+                            ws.mom_matrix.add_at(diag_o, f_conv);
                             let dx = face.centre[0] - centres[owner][0];
                             let dy = face.centre[1] - centres[owner][1];
                             let dphi = (limiter[owner]
                                 * (grad[owner][0] * dx + grad[owner][1] * dy))
                                 .max(-phi[owner]);
-                            ws.rhs_u[owner] -= f * dphi;
+                            ws.rhs_u[owner] -= f_conv * dphi;
                         } else {
                             // Backflow: prescribe the inlet turbulence
                             // level (inletOutlet for scalars).
-                            ws.rhs_u[owner] -= f * backflow_value;
+                            ws.rhs_u[owner] -= f_conv * backflow_value;
                         }
                     }
                     BoundaryCondition::Symmetry => {}
@@ -937,8 +1193,21 @@ pub(crate) fn solve_scalars(
     );
     solve_scalar(ws, &mut state.k, under_relaxation, K_FLOOR)?;
 
-    // --- omega equation: alpha (omega/k) P_k - beta rho omega^2
-    //     + (1 - F1) CD ---
+    // --- omega equation: alpha P_k / (rho nu_t) - beta rho omega^2
+    //     + (1 - F1) CD (SST-2003 form) ---
+    // The 1994 writing alpha (omega/k) P_k is identical only while
+    // nu_t = k/omega. Once the Bradshaw limiter is active
+    // (nu_t = a1 k/(S F2) < k/omega) the two forms differ by the
+    // factor S F2/(a1 omega), and the (omega/k) form makes omega
+    // production proportional to omega itself: omega = 0 becomes a
+    // degenerate fixed point, omega collapses in strongly strained
+    // cells, and nu_t = k/omega then spikes wherever the strain and
+    // F2 are also small (Phase 9 impeller mu_t/mu = 103,983). The
+    // SST-2003 form alpha P_k/(rho nu_t) (Menter, Kuntz & Langtry
+    // 2003; OpenFOAM's GbyNu) keeps production finite as omega -> 0
+    // in strained flow, which is the physical restoring mechanism.
+    // In the flat-plate log layer the limiter is inactive
+    // (a1 omega/S ~ 1.01), so this change does not move the log law.
     for i in 0..mesh.n_cells() {
         let mu_t = rho * state.nut[i];
         let sigma_omega = blend(state.f1[i], SIGMA_OMEGA1, SIGMA_OMEGA2);
@@ -959,8 +1228,7 @@ pub(crate) fn solve_scalars(
         let cd_source = (1.0 - state.f1[i]) * cd;
         state.source_diag[i] =
             beta * rho * state.omega[i] + cd_source / state.omega[i].max(OMEGA_FLOOR);
-        state.source_rhs[i] =
-            alpha * state.omega[i] / state.k[i].max(K_FLOOR) * p_k + 2.0 * cd_source;
+        state.source_rhs[i] = alpha * p_k / (rho * state.nut[i].max(1.0e-30)) + 2.0 * cd_source;
         if let Some(term) = transient {
             state.source_diag[i] += term.a0 * rho / term.dt;
             state.source_rhs[i] +=
@@ -984,7 +1252,6 @@ pub(crate) fn solve_scalars(
         omega_in,
     );
     solve_scalar(ws, &mut state.omega, under_relaxation, OMEGA_FLOOR)?;
-
     state.k_residual = k_residual;
     state.omega_residual = omega_residual;
     state.residual_history.push([k_residual, omega_residual]);
@@ -1097,6 +1364,101 @@ mod tests {
         // Interior cell (0.375, 0.375): distance 0.375.
         let idx = 5;
         assert!((distance[idx] - 0.375).abs() < 1.0e-12, "{}", distance[idx]);
+        Ok(())
+    }
+
+    #[test]
+    fn wall_distance_bvh_matches_brute_force_exactly() {
+        // Deterministic pseudo-random segment soup (LCG), including
+        // degenerate (zero-length) and duplicate segments.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rand = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / (1_u64 << 31) as f64
+        };
+        let mut segments: Vec<[[f64; 2]; 2]> = (0..3000)
+            .map(|_| {
+                [
+                    [rand() * 4.0 - 1.0, rand() * 3.0 - 1.0],
+                    [rand() * 4.0 - 1.0, rand() * 3.0 - 1.0],
+                ]
+            })
+            .collect();
+        segments.push([[0.5, 0.5], [0.5, 0.5]]); // degenerate point segment
+        segments.push([[0.0, 0.0], [1.0, 0.0]]);
+        segments.push([[0.0, 0.0], [1.0, 0.0]]); // duplicate
+        let index = WallDistanceIndex::new(segments.clone());
+        assert_eq!(index.n_segments(), segments.len());
+        assert!(index.n_nodes() > 1);
+        let mut points: Vec<[f64; 2]> = (0..2000)
+            .map(|_| [rand() * 5.0 - 1.5, rand() * 4.0 - 1.5])
+            .collect();
+        points.push([0.5, 0.0]); // on a segment: distance exactly 0
+        points.push([0.5, 0.5]); // on the degenerate segment
+        points.push([1.0e6, -1.0e6]); // far field
+        for point in points {
+            let brute = segments
+                .iter()
+                .map(|segment| point_segment_distance(point, segment[0], segment[1]))
+                .fold(f64::INFINITY, f64::min);
+            let fast = index.nearest_distance(point);
+            assert!(
+                (fast - brute).abs() < 1.0e-12,
+                "point {point:?}: bvh {fast} vs brute {brute}"
+            );
+            assert_eq!(fast, brute, "bitwise identical minimum");
+        }
+        // Empty index is defined (infinity), single segment exact.
+        assert_eq!(
+            WallDistanceIndex::new(Vec::new()).nearest_distance([0.0, 0.0]),
+            f64::INFINITY
+        );
+        let single = WallDistanceIndex::new(vec![[[0.0, 0.0], [2.0, 0.0]]]);
+        assert_eq!(single.nearest_distance([1.0, 3.0]), 3.0);
+        assert_eq!(single.nearest_distance([3.0, 4.0]), (17.0_f64).sqrt());
+    }
+
+    #[test]
+    fn wall_distance_index_agrees_on_mesh() -> CoreResult<()> {
+        let wall = BoundaryCondition::Wall {
+            velocity: [0.0, 0.0],
+        };
+        // Stretched quad mesh (boundary-layer-like) + tri mesh.
+        for mesh in [
+            UnstructuredMesh::quad_grid(
+                60,
+                40,
+                [
+                    Patch::new("west", wall),
+                    Patch::new("east", wall),
+                    Patch::new("south", wall),
+                    Patch::new("north", wall),
+                ],
+                |x, y| [2.0 * x, 0.25 * y * y],
+            )?,
+            UnstructuredMesh::tri_grid(
+                30,
+                30,
+                [
+                    Patch::new("west", wall),
+                    Patch::new("east", wall),
+                    Patch::new("south", wall),
+                    Patch::new("north", wall),
+                ],
+                |x, y| [x + 0.2 * y, y],
+            )?,
+        ] {
+            let config = SteadyConfig::default();
+            let par = ParallelContext::serial();
+            let fast = wall_distance(&mesh, &config, &par)?;
+            let brute = wall_distance_brute_force(&mesh, &config, &par)?;
+            assert_eq!(fast.len(), brute.len());
+            for (a, b) in fast.iter().zip(brute.iter()) {
+                assert!((a - b).abs() < 1.0e-12, "bvh {a} vs brute {b}");
+            }
+        }
         Ok(())
     }
 

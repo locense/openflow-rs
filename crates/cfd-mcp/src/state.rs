@@ -19,7 +19,7 @@ use cfd_core::postprocess::{
     WallRotation,
 };
 use cfd_core::simple::{Residuals, SteadyResult};
-use cfd_core::transient::{ForceSample, TransientResult};
+use cfd_core::transient::{ForceSample, TimeAverageResult, TransientResult};
 use cfd_core::{CaseDefinition, SolveControl};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -221,6 +221,11 @@ pub struct TransientData {
     pub dt_history: Vec<f64>,
     /// Per-step realised max CFL history.
     pub cfl_history: Vec<f64>,
+    /// URANS time-average bundle (Phase 10; `None` unless the case
+    /// set `time_average_start`). The shared result container then
+    /// holds the mean fields, so compare/render/export report
+    /// time-averaged metrics.
+    pub time_average: Option<TimeAverageResult>,
 }
 
 impl TransientData {
@@ -244,6 +249,7 @@ impl TransientData {
             dt_max: result.dt_max,
             dt_history: result.step_history.iter().map(|s| s.dt).collect(),
             cfl_history: result.step_history.iter().map(|s| s.cfl_max).collect(),
+            time_average: result.time_average.clone(),
         }
     }
 }
@@ -266,12 +272,67 @@ pub struct CaseResultData {
 
 impl CaseResultData {
     /// Map a transient result into the shared final-field container.
-    pub fn final_fields_from_transient(result: &TransientResult) -> SteadyResult {
+    /// With URANS time averaging (Phase 10) the container holds the
+    /// mean fields (and mean k/omega/nut), so every post-processing
+    /// tool reports time-averaged metrics; y+ statistics remain the
+    /// final-state values.
+    pub fn final_fields_from_transient(
+        definition: &CaseDefinition,
+        mesh: &cfd_core::UnstructuredMesh,
+        result: &TransientResult,
+    ) -> SteadyResult {
+        let (u, v, p, face_flux, backflow, turbulence) = match &result.time_average {
+            Some(avg) => {
+                let mut backflow = result.backflow;
+                backflow.backflow_fraction = avg.backflow_fraction_mean;
+                backflow.backflow_faces =
+                    (avg.backflow_fraction_mean * backflow.outlet_faces as f64).round() as usize;
+                let turbulence = result.turbulence.clone().map(|mut turb| {
+                    if let (Some(k), Some(omega), Some(nut)) =
+                        (&avg.mean.k, &avg.mean.omega, &avg.mean.nut)
+                    {
+                        turb.k = k.clone();
+                        turb.omega = omega.clone();
+                        turb.nut = nut.clone();
+                        let nu = definition.dynamic_viscosity / definition.density;
+                        turb.nut_ratio_max =
+                            turb.nut.iter().map(|value| value / nu).fold(0.0, f64::max);
+                        let total_volume: f64 = mesh.cell_volumes().iter().sum();
+                        if total_volume > 0.0 {
+                            turb.nut_ratio_mean = turb
+                                .nut
+                                .iter()
+                                .zip(mesh.cell_volumes().iter())
+                                .map(|(value, vol)| value / nu * vol)
+                                .sum::<f64>()
+                                / total_volume;
+                        }
+                    }
+                    turb
+                });
+                (
+                    avg.mean.u.clone(),
+                    avg.mean.v.clone(),
+                    avg.mean.p.clone(),
+                    avg.mean.face_flux.clone(),
+                    backflow,
+                    turbulence,
+                )
+            }
+            None => (
+                result.u.clone(),
+                result.v.clone(),
+                result.p.clone(),
+                result.face_flux.clone(),
+                result.backflow,
+                result.turbulence.clone(),
+            ),
+        };
         SteadyResult {
-            u: result.u.clone(),
-            v: result.v.clone(),
-            p: result.p.clone(),
-            face_flux: result.face_flux.clone(),
+            u,
+            v,
+            p,
+            face_flux,
             iterations: result.steps,
             converged: result.converged_steps == result.steps,
             residual_history: result
@@ -287,7 +348,7 @@ impl CaseResultData {
                 .collect(),
             pressure_inner_iterations: result.pressure_inner_iterations,
             momentum_inner_iterations: result.momentum_inner_iterations,
-            backflow: result.backflow,
+            backflow,
             non_orthogonal_correctors_used: result.non_orthogonal_correctors_used,
             threads_used: result.threads_used,
             preconditioner_used: result.preconditioner_used,
@@ -295,7 +356,7 @@ impl CaseResultData {
             amg_memory_bytes: result.amg_memory_bytes,
             amg_builds: result.amg_builds,
             amg_build_seconds: result.amg_build_seconds,
-            turbulence: result.turbulence.clone(),
+            turbulence,
         }
     }
 }
@@ -478,6 +539,14 @@ impl CaseRecord {
                     "cd_mean": cd_mean,
                     "cl_min": cl_min,
                     "cl_max": cl_max,
+                    "time_average": transient.time_average.as_ref().map(|avg| json!({
+                        "start": avg.start, "end": avg.end, "midpoint": avg.midpoint,
+                        "samples": avg.samples, "weight": avg.weight,
+                        "backflow_fraction_mean": avg.backflow_fraction_mean,
+                        "first_half_samples": avg.first_half.as_ref().map(|h| h.samples),
+                        "second_half_samples": avg.second_half.as_ref().map(|h| h.samples),
+                        "note": "result fields/metrics are time-averaged over this window",
+                    })),
                     "snapshots": transient.snapshots.iter().map(|snapshot| json!({
                         "step": snapshot.step, "time": snapshot.time,
                     })).collect::<Vec<_>>(),
@@ -756,6 +825,116 @@ pub fn strouhal_from_cl_history(
     Some(reference_length / (period * reference_velocity))
 }
 
+/// Pump metrics from one field set (Phase 5 conventions): Q from
+/// the inlet mass flow, mass-weighted total-pressure rise
+/// inlet -> outlet, Tz = torque exerted by the rotating walls on
+/// the fluid, P = omega * Tz, eta = Q * delta_p_total / P.
+/// Non-applicable entries are JSON null.
+#[allow(clippy::too_many_arguments)]
+fn pump_metrics(
+    definition: &CaseDefinition,
+    mesh: &cfd_core::UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    face_flux: &[f64],
+    turbulent: bool,
+) -> Value {
+    let mut metrics = json!({
+        "flow_rate_q": Value::Null,
+        "delta_p_total": Value::Null,
+        "torque_z": Value::Null,
+        "shaft_power": Value::Null,
+        "efficiency": Value::Null,
+    });
+    let Some(mrf) = &definition.mrf else {
+        return metrics;
+    };
+    let rho = definition.density;
+    let mass = mass_balance(mesh, face_flux);
+    let q = mass.inlet_flow / rho;
+    metrics["flow_rate_q"] = json!(q);
+    metrics["mass_relative_imbalance"] = json!(mass.relative_imbalance);
+    let total_pressure = |want_inlet: bool| -> Option<f64> {
+        let (mut num, mut den) = (0.0, 0.0);
+        for (fi, face) in mesh.faces().iter().enumerate() {
+            let Some(patch) = face.patch else { continue };
+            let is_inlet = matches!(mesh.patches()[patch].bc, BoundaryCondition::Inlet { .. });
+            let is_outlet = matches!(
+                mesh.patches()[patch].bc,
+                BoundaryCondition::PressureOutlet { .. }
+            );
+            if (want_inlet && !is_inlet) || (!want_inlet && !is_outlet) {
+                continue;
+            }
+            let velocity = if want_inlet {
+                match definition.boundary(&mesh.patches()[patch].name) {
+                    Some(def) => def.velocity_at(face.centre),
+                    None => mesh.patches()[patch]
+                        .bc
+                        .velocity_at(face.centre)
+                        .unwrap_or([0.0, 0.0]),
+                }
+            } else {
+                [u[face.owner], v[face.owner]]
+            };
+            let pt = p[face.owner] + 0.5 * rho * (velocity[0].powi(2) + velocity[1].powi(2));
+            let weight = if want_inlet {
+                -face_flux[fi]
+            } else {
+                face_flux[fi]
+            };
+            num += weight * pt;
+            den += weight;
+        }
+        if den.abs() > 0.0 {
+            Some(num / den)
+        } else {
+            None
+        }
+    };
+    if let (Some(pt_in), Some(pt_out)) = (total_pressure(true), total_pressure(false)) {
+        metrics["delta_p_total"] = json!(pt_out - pt_in);
+    }
+    let mut torque_on_fluid = 0.0;
+    let mut torque_ok = !mrf.rotating_wall_patches.is_empty();
+    for name in &mrf.rotating_wall_patches {
+        let rotation = WallRotation {
+            centre: mrf.centre,
+            omega: 0.0,
+        };
+        let torque = if turbulent {
+            wall_torque_turbulent(
+                mesh,
+                name,
+                u,
+                v,
+                p,
+                rho,
+                definition.dynamic_viscosity,
+                rotation,
+            )
+        } else {
+            wall_torque(mesh, name, u, v, p, definition.dynamic_viscosity, rotation)
+        };
+        match torque {
+            Ok(torque_fluid_on_wall) => torque_on_fluid -= torque_fluid_on_wall,
+            Err(_) => torque_ok = false,
+        }
+    }
+    if torque_ok {
+        metrics["torque_z"] = json!(torque_on_fluid);
+        let power = mrf.omega * torque_on_fluid;
+        metrics["shaft_power"] = json!(power);
+        if let Some(delta_p) = metrics["delta_p_total"].as_f64() {
+            if power != 0.0 {
+                metrics["efficiency"] = json!(q * delta_p / power);
+            }
+        }
+    }
+    metrics
+}
+
 /// One row of a `compare_cases` table. Metrics that do not apply to a
 /// case (no result yet, steady case has no Strouhal number, non-MRF
 /// case has no pump efficiency, ...) are JSON `null`, never fabricated;
@@ -797,6 +976,10 @@ pub(crate) fn compare_row(
         "nut_ratio_mean": Value::Null,
         "k_residual": Value::Null,
         "omega_residual": Value::Null,
+        "time_average_start": Value::Null,
+        "time_average_end": Value::Null,
+        "time_average_samples": Value::Null,
+        "time_average_backflow_fraction": Value::Null,
     });
     let Some(data) = &record.result else {
         return row;
@@ -898,84 +1081,55 @@ pub(crate) fn compare_row(
         ));
         row["iterations"] = json!(transient.total_outer_iterations);
         row["time_steps"] = json!(transient.steps);
+        if let Some(avg) = &transient.time_average {
+            row["time_average_start"] = json!(avg.start);
+            row["time_average_end"] = json!(avg.end);
+            row["time_average_samples"] = json!(avg.samples);
+            row["time_average_backflow_fraction"] = json!(avg.backflow_fraction_mean);
+        }
     }
 
-    // Pump metrics, MRF cases only: Q from the inlet mass flow,
-    // mass-weighted total-pressure rise inlet -> outlet, Tz = torque
-    // exerted by the rotating walls on the fluid, P = omega * Tz,
-    // eta = Q * delta_p_total / P (Phase 5 conventions).
-    if let Some(mrf) = &definition.mrf {
-        let rho = definition.density;
-        let q = mass.inlet_flow / rho;
-        row["flow_rate_q"] = json!(q);
-        let total_pressure = |want_inlet: bool| -> Option<f64> {
-            let (mut num, mut den) = (0.0, 0.0);
-            for (fi, face) in mesh.faces().iter().enumerate() {
-                let Some(patch) = face.patch else { continue };
-                let is_inlet = matches!(mesh.patches()[patch].bc, BoundaryCondition::Inlet { .. });
-                let is_outlet = matches!(
-                    mesh.patches()[patch].bc,
-                    BoundaryCondition::PressureOutlet { .. }
-                );
-                if (want_inlet && !is_inlet) || (!want_inlet && !is_outlet) {
-                    continue;
-                }
-                let velocity = if want_inlet {
-                    match definition.boundary(&mesh.patches()[patch].name) {
-                        Some(def) => def.velocity_at(face.centre),
-                        None => mesh.patches()[patch]
-                            .bc
-                            .velocity_at(face.centre)
-                            .unwrap_or([0.0, 0.0]),
-                    }
-                } else {
-                    [result.u[face.owner], result.v[face.owner]]
-                };
-                let pt =
-                    result.p[face.owner] + 0.5 * rho * (velocity[0].powi(2) + velocity[1].powi(2));
-                // Signed mass weighting into the domain at the inlet,
-                // out of it at the outlet (backflow faces weigh negative).
-                let weight = if want_inlet {
-                    -result.face_flux[fi]
-                } else {
-                    result.face_flux[fi]
-                };
-                num += weight * pt;
-                den += weight;
-            }
-            if den.abs() > 0.0 {
-                Some(num / den)
-            } else {
-                None
-            }
-        };
-        if let (Some(pt_in), Some(pt_out)) = (total_pressure(true), total_pressure(false)) {
-            row["delta_p_total"] = json!(pt_out - pt_in);
+    // Pump metrics, MRF cases only (Phase 5 conventions; with URANS
+    // time averaging the result container holds mean fields, so these
+    // are time-averaged metrics, Phase 10).
+    if definition.mrf.is_some() {
+        let metrics = pump_metrics(
+            definition,
+            mesh,
+            &result.u,
+            &result.v,
+            &result.p,
+            &result.face_flux,
+            result.turbulence.is_some(),
+        );
+        for key in [
+            "flow_rate_q",
+            "delta_p_total",
+            "torque_z",
+            "shaft_power",
+            "efficiency",
+        ] {
+            row[key] = metrics[key].clone();
         }
-        let mut torque_on_fluid = 0.0;
-        let mut torque_ok = !mrf.rotating_wall_patches.is_empty();
-        for name in &mrf.rotating_wall_patches {
-            match result_wall_torque(
-                definition,
-                mesh,
-                result,
-                name,
-                WallRotation {
-                    centre: mrf.centre,
-                    omega: 0.0,
-                },
-            ) {
-                Ok(torque_fluid_on_wall) => torque_on_fluid -= torque_fluid_on_wall,
-                Err(_) => torque_ok = false,
-            }
-        }
-        if torque_ok {
-            row["torque_z"] = json!(torque_on_fluid);
-            let power = mrf.omega * torque_on_fluid;
-            row["shaft_power"] = json!(power);
-            if let Some(delta_p) = row["delta_p_total"].as_f64() {
-                if power != 0.0 {
-                    row["efficiency"] = json!(q * delta_p / power);
+        if let Some(avg) = data
+            .transient
+            .as_ref()
+            .and_then(|transient| transient.time_average.as_ref())
+        {
+            for (key, half) in [
+                ("time_average_first_half", &avg.first_half),
+                ("time_average_second_half", &avg.second_half),
+            ] {
+                if let Some(half) = half {
+                    row[key] = pump_metrics(
+                        definition,
+                        mesh,
+                        &half.u,
+                        &half.v,
+                        &half.p,
+                        &half.face_flux,
+                        result.turbulence.is_some(),
+                    );
                 }
             }
         }

@@ -384,9 +384,18 @@ pub fn run_transient_case(
         Arc::new(move |view: cfd_core::SnapshotView<'_>| {
             let file_name = cfd_io::snapshot_file_name(view.step as u64);
             let path = dir.join("snapshots").join(&file_name);
-            cfd_io::write_vtu(&path, &mesh, view.u, view.v, view.p).map_err(|err| {
-                cfd_core::CoreError::Numerical(format!("write snapshot {}: {err}", path.display()))
-            })?;
+            let fields: Vec<(&str, &[f64])> = match (view.k, view.omega, view.nut) {
+                (Some(k), Some(omega), Some(nut)) => vec![("k", k), ("omega", omega), ("nut", nut)],
+                _ => Vec::new(),
+            };
+            cfd_io::write_vtu_with_fields(&path, &mesh, view.u, view.v, view.p, &fields).map_err(
+                |err| {
+                    cfd_core::CoreError::Numerical(format!(
+                        "write snapshot {}: {err}",
+                        path.display()
+                    ))
+                },
+            )?;
             if let Ok(mut guard) = entries.lock() {
                 guard.push(cfd_io::PvdEntry {
                     timestep: view.time,
@@ -543,6 +552,15 @@ fn solve_transient_command(
             ),
         )
     };
+    let time_average_json = result.time_average.as_ref().map(|avg| {
+        json!({
+            "start": avg.start, "end": avg.end, "midpoint": avg.midpoint,
+            "samples": avg.samples, "weight": avg.weight,
+            "backflow_fraction_mean": avg.backflow_fraction_mean,
+            "first_half_samples": avg.first_half.as_ref().map(|h| h.samples),
+            "second_half_samples": avg.second_half.as_ref().map(|h| h.samples),
+        })
+    });
     let summary = json!({
         "case": case.name,
         "solver": "transient",
@@ -605,6 +623,7 @@ fn solve_transient_command(
             "cl_min": cl_min,
             "cl_max": cl_max,
         },
+        "time_average": time_average_json,
         "snapshots_taken": result.snapshots_taken,
         "snapshot_entries": snapshot_entries.iter().map(|e| json!({
             "timestep": e.timestep, "file": e.file,

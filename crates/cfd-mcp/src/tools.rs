@@ -34,8 +34,7 @@ use crate::render::{
     render_case_blocking, render_performance_curve_blocking, sample_field, RenderCaseParams,
 };
 use crate::runner::{
-    cancel_case, lock_manager, start_case, start_case_with_initial, SharedCaseManager,
-    DEFAULT_TIMEOUT_SECONDS,
+    cancel_case, lock_manager, start_case_with_initial, SharedCaseManager, DEFAULT_TIMEOUT_SECONDS,
 };
 use crate::state::{
     compare_cases_json, compare_row, mesh_summary_json, CaseManager, CaseRecord, CaseState,
@@ -272,6 +271,9 @@ pub struct CaseParams {
     pub max_growth_factor: Option<f64>,
     /// Snapshot interval [s] (transient; enables PVD + animation).
     pub snapshot_interval: Option<f64>,
+    /// URANS time-averaging window start [s] (transient, Phase 10):
+    /// average fields/metrics over [time_average_start, end_time].
+    pub time_average_start: Option<f64>,
     /// Wall patch for the per-step force history (default first wall).
     pub force_patch: Option<String>,
     /// Initial velocity [u, v] (default inlet velocity).
@@ -387,6 +389,7 @@ impl CaseParams {
         case.time_step = self.time_step;
         case.end_time = self.end_time;
         case.snapshot_interval = self.snapshot_interval;
+        case.time_average_start = self.time_average_start;
         case.force_patch = self.force_patch;
         case.initial_velocity = self.initial_velocity;
         if let Some(mrf) = self.mrf {
@@ -528,6 +531,12 @@ pub struct StartSimulationParams {
     /// and the case ends `failed` with a timeout error.
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
+    /// Optional completed case on the same mesh to warm-start from
+    /// (Phase 10: steady -> URANS continuation; the source result
+    /// fields, including SST k/omega when present, become the
+    /// initial field).
+    #[serde(default)]
+    pub warm_start_from: Option<String>,
 }
 
 /// Parameters naming one case.
@@ -1003,12 +1012,41 @@ impl OpenFlowMcp {
         peer: Peer<RoleServer>,
     ) -> ToolResult {
         let timeout = params.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
-        let status = start_case(
+        let initial_field = match &params.warm_start_from {
+            Some(source_id) => {
+                let source = self.case_record(source_id).map_err(to_error_data)?;
+                let target = self.case_record(&params.case_id).map_err(to_error_data)?;
+                if source.mesh_path != target.mesh_path {
+                    return Err(to_error_data(McpError::InvalidConfig(format!(
+                        "warm_start_from case {source_id} uses a different mesh"
+                    ))));
+                }
+                let data = source.result.as_ref().ok_or_else(|| {
+                    to_error_data(McpError::InvalidConfig(format!(
+                        "warm_start_from case {source_id} has no result (state {:?})",
+                        source.state
+                    )))
+                })?;
+                Some(cfd_core::InitialField {
+                    u: data.result.u.clone(),
+                    v: data.result.v.clone(),
+                    p: data.result.p.clone(),
+                    turbulence: data
+                        .result
+                        .turbulence
+                        .as_ref()
+                        .map(|t| (t.k.clone(), t.omega.clone())),
+                })
+            }
+            None => None,
+        };
+        let status = start_case_with_initial(
             Arc::clone(&self.manager),
             &params.case_id,
             timeout,
             Some(peer),
             meta.get_progress_token(),
+            initial_field,
         )
         .map_err(to_error_data)?;
         ok(status)
