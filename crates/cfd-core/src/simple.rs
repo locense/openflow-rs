@@ -31,6 +31,7 @@ use crate::parallel::{
     abs_sum_par, reduction_partials, resolve_threads, with_thread_pool, ParallelContext,
 };
 use crate::solve_control::{SolveControl, SolveProgress};
+use crate::turbulence::{solve_scalars, SstConfig, SstState, TurbulenceResult};
 
 /// Spatially varying inlet velocity profile `u(x)`.
 pub type InletProfile = Arc<dyn Fn([f64; 2]) -> [f64; 2] + Send + Sync>;
@@ -45,6 +46,12 @@ pub struct InitialField {
     pub v: Vec<f64>,
     /// Cell-centred pressure.
     pub p: Vec<f64>,
+    /// Cell-centred `(k, omega)` warm-start fields for SST cases
+    /// (Phase 9 sweep continuation). Without them a warm-started
+    /// SST point re-initialises turbulence from the inlet level
+    /// while the velocity field is developed, and whether
+    /// turbulence re-develops becomes path-dependent.
+    pub turbulence: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 /// Configuration of the steady SIMPLE solver.
@@ -100,6 +107,9 @@ pub struct SteadyConfig {
     /// Optional MRF rotating zone (Phase 5, absolute-velocity
     /// formulation). Resolve with [`SteadyConfig::attach_mrf`].
     pub mrf: Option<MrfConfig>,
+    /// Optional k-omega SST turbulence closure (Phase 9). `None`
+    /// (default) is the laminar Phase 1-8 path, unchanged.
+    pub turbulence: Option<SstConfig>,
     /// Rayon worker threads (Phase 7). `0` = auto
     /// (`min(available cores, 2)`); `1` forces serial. Meshes below
     /// the parallel threshold stay serial regardless.
@@ -127,6 +137,7 @@ impl Default for SteadyConfig {
             initial_field: None,
             pseudo_transient_cfl: None,
             mrf: None,
+            turbulence: None,
             num_threads: 0,
         }
     }
@@ -151,6 +162,7 @@ impl SteadyConfig {
             pseudo_transient_cfl: case.pseudo_transient_cfl,
             momentum_inner_tolerance: case.momentum_inner_tolerance.unwrap_or(1.0e-4),
             non_orthogonal_correctors: case.non_orthogonal_correctors.unwrap_or(1),
+            turbulence: SstConfig::from_case(case),
             ..Self::default()
         }
     }
@@ -295,6 +307,8 @@ pub struct SteadyResult {
     pub amg_builds: usize,
     /// Total AMG hierarchy build wall time [s].
     pub amg_build_seconds: f64,
+    /// k-omega SST fields/diagnostics (`None` for laminar cases).
+    pub turbulence: Option<TurbulenceResult>,
 }
 
 impl SteadyResult {
@@ -464,8 +478,13 @@ pub(crate) fn assemble_momentum(
     face_flux: &[f64],
     u: &[f64],
     v: &[f64],
+    mu_eff: Option<&[f64]>,
+    wall_mu: Option<&[f64]>,
 ) {
     let mu = config.viscosity;
+    // Effective (molecular + turbulent) viscosity of a cell; the
+    // laminar path (`mu_eff = None`) is bit-identical to Phase 1-8.
+    let cell_mu = |cell: usize| mu_eff.map(|field| field[cell]).unwrap_or(mu);
     ws.mom_matrix.zero_values();
     for i in 0..mesh.n_cells() {
         ws.rhs_u[i] = 0.0;
@@ -484,7 +503,9 @@ pub(crate) fn assemble_momentum(
                 ws.rhs_u[nb] += p_f * face.sf[0];
                 ws.rhs_v[nb] += p_f * face.sf[1];
 
-                let diff = mu * face.alpha;
+                let g_mu = face.interp_g;
+                let mu_f = g_mu * cell_mu(owner) + (1.0 - g_mu) * cell_mu(nb);
+                let diff = mu_f * face.alpha;
                 let [pos_on, pos_no] = ws.face_pos[fi];
                 let diag_o = ws.mom_matrix.diag_pos(owner);
                 let diag_n = ws.mom_matrix.diag_pos(nb);
@@ -525,8 +546,8 @@ pub(crate) fn assemble_momentum(
                     g * ws.grad_v[owner][0] + (1.0 - g) * ws.grad_v[nb][0],
                     g * ws.grad_v[owner][1] + (1.0 - g) * ws.grad_v[nb][1],
                 ];
-                let corr_u = mu * (face.k[0] * gu_f[0] + face.k[1] * gu_f[1]);
-                let corr_v = mu * (face.k[0] * gv_f[0] + face.k[1] * gv_f[1]);
+                let corr_u = mu_f * (face.k[0] * gu_f[0] + face.k[1] * gu_f[1]);
+                let corr_v = mu_f * (face.k[0] * gv_f[0] + face.k[1] * gv_f[1]);
                 ws.rhs_u[owner] += corr_u;
                 ws.rhs_v[owner] += corr_v;
                 ws.rhs_u[nb] -= corr_u;
@@ -583,15 +604,29 @@ pub(crate) fn assemble_momentum(
                         ws.rhs_v[owner] -= f_conv * ub[1];
                         // Dirichlet diffusion (wall-normal finite difference
                         // coefficient mu*alpha = mu*area/d_perp on orthogonal
-                        // faces) + non-orthogonal correction.
-                        let diff = mu * face.alpha;
+                        // faces) + non-orthogonal correction. With SST the
+                        // wall faces use the automatic-wall-treatment
+                        // effective viscosity (Spalding law), inlets the
+                        // owner-cell effective viscosity.
+                        let is_wall = matches!(
+                            bc,
+                            BoundaryCondition::Wall { .. } | BoundaryCondition::RotatingWall { .. }
+                        ) || rotating_wall;
+                        let mu_b = if is_wall {
+                            wall_mu.map(|field| field[fi]).unwrap_or(mu)
+                        } else {
+                            cell_mu(owner)
+                        };
+                        let diff = mu_b * face.alpha;
                         ws.mom_matrix.add_at(diag_o, diff);
                         ws.rhs_u[owner] += diff * ub[0]
-                            + mu * (face.k[0] * ws.grad_u[owner][0]
-                                + face.k[1] * ws.grad_u[owner][1]);
+                            + mu_b
+                                * (face.k[0] * ws.grad_u[owner][0]
+                                    + face.k[1] * ws.grad_u[owner][1]);
                         ws.rhs_v[owner] += diff * ub[1]
-                            + mu * (face.k[0] * ws.grad_v[owner][0]
-                                + face.k[1] * ws.grad_v[owner][1]);
+                            + mu_b
+                                * (face.k[0] * ws.grad_v[owner][0]
+                                    + face.k[1] * ws.grad_v[owner][1]);
                     }
                     BoundaryCondition::PressureOutlet { .. } => {
                         if f_conv >= 0.0 {
@@ -1044,6 +1079,19 @@ fn solve_steady_inner(
 ) -> CoreResult<SteadyResult> {
     let n = mesh.n_cells();
     let mut ws = Workspace::new(mesh, par)?;
+    let mut sst_state = match config.turbulence {
+        Some(sst) => Some(SstState::new(
+            mesh,
+            config,
+            sst,
+            &par,
+            config
+                .initial_field
+                .as_ref()
+                .and_then(|field| field.turbulence.as_ref()),
+        )?),
+        None => None,
+    };
     let (mut u, mut v, mut p) = match &config.initial_field {
         Some(field) => {
             if field.u.len() != n || field.v.len() != n || field.p.len() != n {
@@ -1149,7 +1197,19 @@ fn solve_steady_inner(
             &par,
         );
 
-        assemble_momentum(mesh, config, &mut ws, &p, &face_flux, &u, &v);
+        if let Some(state) = &mut sst_state {
+            state.refresh(mesh, config, &ws, &u, &v);
+        }
+        let (mu_eff, wall_mu) = match &sst_state {
+            Some(state) => (
+                Some(state.mu_eff.as_slice()),
+                Some(state.wall_mu.as_slice()),
+            ),
+            None => (None, None),
+        };
+        assemble_momentum(
+            mesh, config, &mut ws, &p, &face_flux, &u, &v, mu_eff, wall_mu,
+        );
 
         // --- Residuals (mesh-refinement-independent normalisation) ---
         cell_imbalance(mesh, &face_flux, &mut ws.imbalance, &ws.par);
@@ -1171,7 +1231,12 @@ fn solve_steady_inner(
         }
         let momentum_u = res_u / mom_scale.max(1.0e-300);
         let momentum_v = res_v / mom_scale.max(1.0e-300);
-        let overall = continuity.max(momentum_u).max(momentum_v);
+        let mut overall = continuity.max(momentum_u).max(momentum_v);
+        if let Some(state) = &sst_state {
+            // SST convergence requires the k/omega equations too
+            // (residuals from the previous segregated sweep).
+            overall = overall.max(state.k_residual).max(state.omega_residual);
+        }
         history.push(Residuals {
             iteration,
             continuity,
@@ -1301,9 +1366,43 @@ fn solve_steady_inner(
                 *pi -= mean;
             }
         }
+        // Segregated SST sweep with the corrected face fluxes.
+        if let Some(state) = &mut sst_state {
+            solve_scalars(mesh, config, &mut ws, state, &u, &v, &face_flux, None)?;
+        }
     }
 
     let backflow = crate::postprocess::backflow_diagnostics(mesh, &face_flux);
+    let turbulence = match &mut sst_state {
+        Some(state) => {
+            // Final wall-treatment refresh so y+ / nut diagnostics
+            // match the reported fields exactly.
+            pressure_boundary_values(mesh, &p, &mut ws.bnd_p);
+            for (fi, face) in mesh.faces().iter().enumerate() {
+                if face.patch.is_some() {
+                    match boundary_velocity(mesh, config, fi) {
+                        Some(ub) => {
+                            ws.bnd_u[fi] = ub[0];
+                            ws.bnd_v[fi] = ub[1];
+                        }
+                        None => {
+                            ws.bnd_u[fi] = u[face.owner];
+                            ws.bnd_v[fi] = v[face.owner];
+                        }
+                    }
+                }
+            }
+            ws.lsq.compute3_par(
+                [&u, &v, &p],
+                [&ws.bnd_u, &ws.bnd_v, &ws.bnd_p],
+                [&mut ws.grad_u, &mut ws.grad_v, &mut ws.grad_p],
+                &par,
+            );
+            state.refresh(mesh, config, &ws, &u, &v);
+            Some(state.result(mesh, config))
+        }
+        None => None,
+    };
     Ok(SteadyResult {
         u,
         v,
@@ -1322,6 +1421,7 @@ fn solve_steady_inner(
         amg_memory_bytes: ws.amg.as_ref().map(|amg| amg.memory_bytes()).unwrap_or(0),
         amg_builds: ws.amg_builds,
         amg_build_seconds: ws.amg_build_seconds,
+        turbulence,
     })
 }
 
@@ -1447,6 +1547,7 @@ mod tests {
                 u: cold.u.clone(),
                 v: cold.v.clone(),
                 p: cold.p.clone(),
+                turbulence: None,
             }),
             ..config.clone()
         };
@@ -1464,6 +1565,7 @@ mod tests {
                 u: vec![0.0; 3],
                 v: vec![0.0; 3],
                 p: vec![0.0; 3],
+                turbulence: None,
             }),
             ..config
         };

@@ -40,11 +40,31 @@ fn check_len(name: &str, values: &[f64], expected: usize) -> IoResult<()> {
 /// Cell data: scalars `u`, `v`, `p` and vector `velocity` (z = 0).
 /// VTK cell types: 5 (triangle), 9 (quad).
 pub fn render_vtu(mesh: &UnstructuredMesh, u: &[f64], v: &[f64], p: &[f64]) -> IoResult<String> {
+    render_vtu_with_fields(mesh, u, v, p, &[])
+}
+
+/// Like [`render_vtu`], with extra named cell-data scalar fields
+/// (Phase 9 turbulence: `k`, `omega`, `nut`).
+pub fn render_vtu_with_fields(
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    extra_fields: &[(&str, &[f64])],
+) -> IoResult<String> {
     let n_cells = mesh.n_cells();
     check_len("u", u, n_cells)?;
     check_len("v", v, n_cells)?;
     check_len("p", p, n_cells)?;
     for (name, values) in [("u", u), ("v", v), ("p", p)] {
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(IoError::FieldMismatch(format!(
+                "field `{name}` contains non-finite values"
+            )));
+        }
+    }
+    for (name, values) in extra_fields {
+        check_len(name, values, n_cells)?;
         if values.iter().any(|x| !x.is_finite()) {
             return Err(IoError::FieldMismatch(format!(
                 "field `{name}` contains non-finite values"
@@ -117,6 +137,17 @@ pub fn render_vtu(mesh: &UnstructuredMesh, u: &[f64], v: &[f64], p: &[f64]) -> I
         }
         out.push_str("</DataArray>\n");
     }
+    for (name, values) in extra_fields {
+        let _ = writeln!(
+            out,
+            "<DataArray type=\"Float64\" Name=\"{}\" format=\"ascii\">",
+            xml_escape(name)
+        );
+        for value in *values {
+            let _ = writeln!(out, "{value:.17e}");
+        }
+        out.push_str("</DataArray>\n");
+    }
     out.push_str(
         "<DataArray type=\"Float64\" Name=\"velocity\" NumberOfComponents=\"3\" format=\"ascii\">\n",
     );
@@ -137,7 +168,19 @@ pub fn write_vtu(
     v: &[f64],
     p: &[f64],
 ) -> IoResult<()> {
-    let text = render_vtu(mesh, u, v, p)?;
+    write_vtu_with_fields(path, mesh, u, v, p, &[])
+}
+
+/// Like [`write_vtu`], with extra named cell-data scalar fields.
+pub fn write_vtu_with_fields(
+    path: &Path,
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    extra_fields: &[(&str, &[f64])],
+) -> IoResult<()> {
+    let text = render_vtu_with_fields(mesh, u, v, p, extra_fields)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|source| IoError::Fs {
@@ -161,6 +204,17 @@ pub fn render_vtk_legacy(
     u: &[f64],
     v: &[f64],
     p: &[f64],
+) -> IoResult<String> {
+    render_vtk_legacy_with_fields(mesh, u, v, p, &[])
+}
+
+/// Like [`render_vtk_legacy`], with extra named cell-data fields.
+pub fn render_vtk_legacy_with_fields(
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    extra_fields: &[(&str, &[f64])],
 ) -> IoResult<String> {
     let n_cells = mesh.n_cells();
     check_len("u", u, n_cells)?;
@@ -204,8 +258,19 @@ pub fn render_vtk_legacy(
         };
         let _ = writeln!(out, "{vtk_type}");
     }
+    for (name, values) in extra_fields {
+        check_len(name, values, n_cells)?;
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(IoError::FieldMismatch(format!(
+                "field `{name}` contains non-finite values"
+            )));
+        }
+    }
     let _ = writeln!(out, "CELL_DATA {n_cells}");
-    for (name, values) in [("u", u), ("v", v), ("p", p)] {
+    for (name, values) in [("u", u), ("v", v), ("p", p)]
+        .into_iter()
+        .chain(extra_fields.iter().copied())
+    {
         let _ = writeln!(out, "SCALARS {name} double 1\nLOOKUP_TABLE default");
         for value in values {
             let _ = writeln!(out, "{value:.17e}");
@@ -226,7 +291,19 @@ pub fn write_vtk_legacy(
     v: &[f64],
     p: &[f64],
 ) -> IoResult<()> {
-    let text = render_vtk_legacy(mesh, u, v, p)?;
+    write_vtk_legacy_with_fields(path, mesh, u, v, p, &[])
+}
+
+/// Like [`write_vtk_legacy`], with extra named cell-data fields.
+pub fn write_vtk_legacy_with_fields(
+    path: &Path,
+    mesh: &UnstructuredMesh,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    extra_fields: &[(&str, &[f64])],
+) -> IoResult<()> {
+    let text = render_vtk_legacy_with_fields(mesh, u, v, p, extra_fields)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|source| IoError::Fs {
@@ -369,6 +446,36 @@ mod tests {
         assert!(text.contains("\n4\n8\n"));
         assert_eq!(text.lines().filter(|line| *line == "9").count(), 2);
         assert!(text.trim_end().ends_with("</VTKFile>"));
+        Ok(())
+    }
+
+    #[test]
+    fn renders_turbulence_fields_in_vtu_and_legacy() -> TestResult {
+        let mesh = tiny_mesh()?;
+        let k = [0.01, 0.02];
+        let omega = [10.0, 20.0];
+        let nut = [1.0e-4, 2.0e-4];
+        let fields: [(&str, &[f64]); 3] = [("k", &k), ("omega", &omega), ("nut", &nut)];
+        let text = render_vtu_with_fields(&mesh, &[1.0, 2.0], &[0.0, 0.0], &[0.0, 0.0], &fields)?;
+        for name in ["k", "omega", "nut"] {
+            assert!(text.contains(&format!("Name=\"{name}\"")), "missing {name}");
+        }
+        let legacy =
+            render_vtk_legacy_with_fields(&mesh, &[1.0, 2.0], &[0.0, 0.0], &[0.0, 0.0], &fields)?;
+        for name in ["k", "omega", "nut"] {
+            assert!(
+                legacy.contains(&format!("SCALARS {name} double")),
+                "missing {name}"
+            );
+        }
+        assert!(render_vtu_with_fields(
+            &mesh,
+            &[1.0, 2.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[("k", &[0.01])]
+        )
+        .is_err());
         Ok(())
     }
 

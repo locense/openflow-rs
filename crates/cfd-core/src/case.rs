@@ -20,6 +20,18 @@ pub enum SolverKind {
     Transient,
 }
 
+/// Turbulence closure (Phase 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TurbulenceModel {
+    /// Laminar (default; Phase 1-8 behaviour, zero regression).
+    #[default]
+    Laminar,
+    /// Menter k-omega SST two-equation model with automatic wall
+    /// treatment (Phase 9).
+    KOmegaSst,
+}
+
 /// Time-integration scheme for transient cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -295,6 +307,17 @@ pub struct CaseDefinition {
     /// component is a clean way to seed asymmetric wake development.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_velocity: Option<[f64; 2]>,
+    /// Turbulence closure: `laminar` (default) or `k_omega_sst`.
+    #[serde(default)]
+    pub turbulence_model: TurbulenceModel,
+    /// Inlet turbulence intensity I (SST only, default 0.05):
+    /// `k_in = 1.5 (I U_ref)^2`.
+    #[serde(default = "default_turbulence_intensity")]
+    pub turbulence_intensity: f64,
+    /// Inlet turbulent-to-molecular viscosity ratio mu_t/mu (SST
+    /// only, default 10): sets `omega_in = rho k_in / (ratio mu)`.
+    #[serde(default = "default_turbulent_viscosity_ratio")]
+    pub turbulent_viscosity_ratio: f64,
     /// Optional MRF rotating-zone settings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mrf: Option<MrfSettings>,
@@ -308,6 +331,14 @@ pub struct CaseDefinition {
     /// normalisation. `None` means the inlet velocity magnitude.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_velocity: Option<f64>,
+}
+
+fn default_turbulence_intensity() -> f64 {
+    0.05
+}
+
+fn default_turbulent_viscosity_ratio() -> f64 {
+    10.0
 }
 
 fn default_target_cfl() -> f64 {
@@ -349,6 +380,9 @@ impl Default for CaseDefinition {
             snapshot_interval: None,
             force_patch: None,
             initial_velocity: None,
+            turbulence_model: TurbulenceModel::Laminar,
+            turbulence_intensity: 0.05,
+            turbulent_viscosity_ratio: 10.0,
             mrf: None,
             boundaries: Vec::new(),
             reference_length: 1.0,
@@ -532,6 +566,16 @@ impl CaseDefinition {
                 return Err(CoreError::invalid_case("max_dt", "must be >= min_dt"));
             }
         }
+        if !(self.turbulence_intensity.is_finite()
+            && self.turbulence_intensity > 0.0
+            && self.turbulence_intensity < 1.0)
+        {
+            return Err(CoreError::invalid_case(
+                "turbulence_intensity",
+                format!("must be in (0, 1), got {}", self.turbulence_intensity),
+            ));
+        }
+        positive("turbulent_viscosity_ratio", self.turbulent_viscosity_ratio)?;
         positive("reference_length", self.reference_length)?;
         if let Some(u) = self.reference_velocity {
             positive("reference_velocity", u)?;

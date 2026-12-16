@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cfd_core::mesh::BoundaryCondition;
-use cfd_core::postprocess::{mass_balance, wall_force, wall_torque, WallRotation};
+use cfd_core::postprocess::{
+    mass_balance, wall_force, wall_force_turbulent, wall_torque, wall_torque_turbulent, WallForce,
+    WallRotation,
+};
 use cfd_core::simple::{Residuals, SteadyResult};
 use cfd_core::transient::{ForceSample, TransientResult};
 use cfd_core::{CaseDefinition, SolveControl};
@@ -23,6 +26,90 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{McpError, McpResult};
+
+/// Wall force with SST automatic-wall-treatment shear when the
+/// result carries turbulence fields, laminar shear otherwise.
+pub(crate) fn result_wall_force(
+    definition: &CaseDefinition,
+    mesh: &cfd_core::UnstructuredMesh,
+    result: &SteadyResult,
+    patch_name: &str,
+) -> Result<WallForce, cfd_core::CoreError> {
+    if result.turbulence.is_some() {
+        wall_force_turbulent(
+            mesh,
+            patch_name,
+            &result.u,
+            &result.v,
+            &result.p,
+            definition.density,
+            definition.dynamic_viscosity,
+        )
+    } else {
+        wall_force(
+            mesh,
+            patch_name,
+            &result.u,
+            &result.v,
+            &result.p,
+            definition.dynamic_viscosity,
+        )
+    }
+}
+
+/// Wall torque counterpart of [`result_wall_force`].
+pub(crate) fn result_wall_torque(
+    definition: &CaseDefinition,
+    mesh: &cfd_core::UnstructuredMesh,
+    result: &SteadyResult,
+    patch_name: &str,
+    rotation: WallRotation,
+) -> Result<f64, cfd_core::CoreError> {
+    if result.turbulence.is_some() {
+        wall_torque_turbulent(
+            mesh,
+            patch_name,
+            &result.u,
+            &result.v,
+            &result.p,
+            definition.density,
+            definition.dynamic_viscosity,
+            rotation,
+        )
+    } else {
+        wall_torque(
+            mesh,
+            patch_name,
+            &result.u,
+            &result.v,
+            &result.p,
+            definition.dynamic_viscosity,
+            rotation,
+        )
+    }
+}
+
+/// Turbulence diagnostics JSON block (Phase 9; `null` laminar).
+pub(crate) fn turbulence_json(definition: &CaseDefinition, result: &SteadyResult) -> Value {
+    match &result.turbulence {
+        Some(t) => json!({
+            "model": "k_omega_sst",
+            "turbulence_intensity": definition.turbulence_intensity,
+            "turbulent_viscosity_ratio": definition.turbulent_viscosity_ratio,
+            "k_residual": t.k_residual,
+            "omega_residual": t.omega_residual,
+            "yplus": {
+                "faces": t.yplus.faces,
+                "min": t.yplus.min,
+                "mean": t.yplus.mean,
+                "max": t.yplus.max,
+            },
+            "nut_ratio_max": t.nut_ratio_max,
+            "nut_ratio_mean": t.nut_ratio_mean,
+        }),
+        None => Value::Null,
+    }
+}
 
 /// Lifecycle state of one case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -208,6 +295,7 @@ impl CaseResultData {
             amg_memory_bytes: result.amg_memory_bytes,
             amg_builds: result.amg_builds,
             amg_build_seconds: result.amg_build_seconds,
+            turbulence: result.turbulence.clone(),
         }
     }
 }
@@ -325,14 +413,9 @@ impl CaseRecord {
             let mut wall_forces = serde_json::Map::new();
             for patch in mesh.patches() {
                 if patch.bc.is_wall() {
-                    if let Ok(force) = wall_force(
-                        mesh,
-                        &patch.name,
-                        &result.u,
-                        &result.v,
-                        &result.p,
-                        self.definition.dynamic_viscosity,
-                    ) {
+                    if let Ok(force) =
+                        result_wall_force(&self.definition, mesh, result, &patch.name)
+                    {
                         wall_forces.insert(
                             patch.name.clone(),
                             json!({
@@ -353,6 +436,7 @@ impl CaseRecord {
                 }
             }
             summary["wall_forces"] = Value::Object(wall_forces);
+            summary["turbulence"] = turbulence_json(&self.definition, result);
             if let Some(transient) = &data.transient {
                 let history = &transient.force_history;
                 let (cd_mean, cl_min, cl_max) = if history.is_empty() {
@@ -705,6 +789,14 @@ pub(crate) fn compare_row(
         "outlet_backflow_fraction": Value::Null,
         "mass_relative_imbalance": Value::Null,
         "patch_flows": Value::Null,
+        "turbulence_model": match definition.turbulence_model { cfd_core::TurbulenceModel::Laminar => "laminar", cfd_core::TurbulenceModel::KOmegaSst => "k_omega_sst", },
+        "yplus_min": Value::Null,
+        "yplus_mean": Value::Null,
+        "yplus_max": Value::Null,
+        "nut_ratio_max": Value::Null,
+        "nut_ratio_mean": Value::Null,
+        "k_residual": Value::Null,
+        "omega_residual": Value::Null,
     });
     let Some(data) = &record.result else {
         return row;
@@ -718,6 +810,15 @@ pub(crate) fn compare_row(
     row["elapsed_seconds"] = json!(data.elapsed_seconds);
     row["final_residual"] = json!(result.final_residuals().map(|r| r.overall));
     row["outlet_backflow_fraction"] = json!(result.backflow.backflow_fraction);
+    if let Some(turbulence) = &result.turbulence {
+        row["yplus_min"] = json!(turbulence.yplus.min);
+        row["yplus_mean"] = json!(turbulence.yplus.mean);
+        row["yplus_max"] = json!(turbulence.yplus.max);
+        row["nut_ratio_max"] = json!(turbulence.nut_ratio_max);
+        row["nut_ratio_mean"] = json!(turbulence.nut_ratio_mean);
+        row["k_residual"] = json!(turbulence.k_residual);
+        row["omega_residual"] = json!(turbulence.omega_residual);
+    }
     let mass = mass_balance(mesh, &result.face_flux);
     row["mass_relative_imbalance"] = json!(mass.relative_imbalance);
     // Signed volumetric flow per boundary patch (positive = leaving).
@@ -751,14 +852,7 @@ pub(crate) fn compare_row(
                 .map(|patch| patch.name.clone())
         });
     if let Some(name) = &patch_name {
-        if let Ok(force) = wall_force(
-            mesh,
-            name,
-            &result.u,
-            &result.v,
-            &result.p,
-            definition.dynamic_viscosity,
-        ) {
+        if let Ok(force) = result_wall_force(definition, mesh, result, name) {
             let u_ref = definition.effective_reference_velocity();
             row["force_patch"] = json!(name);
             row["cd"] = json!(
@@ -861,13 +955,11 @@ pub(crate) fn compare_row(
         let mut torque_on_fluid = 0.0;
         let mut torque_ok = !mrf.rotating_wall_patches.is_empty();
         for name in &mrf.rotating_wall_patches {
-            match wall_torque(
+            match result_wall_torque(
+                definition,
                 mesh,
+                result,
                 name,
-                &result.u,
-                &result.v,
-                &result.p,
-                definition.dynamic_viscosity,
                 WallRotation {
                     centre: mrf.centre,
                     omega: 0.0,
@@ -912,6 +1004,7 @@ pub fn compare_cases_json(
             "pump_metrics": "MRF cases only: Q = inlet mass flow / rho, delta_p_total = mass-weighted total pressure outlet minus inlet, torque_z = rotating-wall torque on the fluid, shaft_power = omega*torque_z, efficiency = Q*delta_p_total/shaft_power",
             "patch_flows": "signed volumetric flow per boundary patch, positive leaving the domain",
             "null_metrics": "metric does not apply or case has no completed result; state is reported instead of fabricating values",
+            "turbulence": "k-omega SST cases only: wall y+ min/mean/max (automatic wall treatment), mu_t/mu max/mean, k/omega residuals; wall forces/torque use wall-function shear",
         },
     })
 }

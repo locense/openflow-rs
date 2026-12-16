@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cfd_core::mesh::BoundaryCondition;
-use cfd_core::postprocess::{mass_balance, wall_force};
+use cfd_core::postprocess::{
+    mass_balance, wall_force, wall_force_turbulent, wall_torque_turbulent,
+};
 use cfd_core::simple::{solve_steady, SteadyConfig};
 use cfd_core::transient::{solve_transient, SnapshotCallback, TransientConfig, TransientResult};
 use cfd_core::{CaseDefinition, SolveControl, SolverKind};
@@ -218,6 +220,41 @@ fn env_threads() -> Option<usize> {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|&n| n >= 1)
+}
+
+/// Turbulence summary block (Phase 9 SST diagnostics; `null` laminar).
+fn turbulence_json(
+    case: &CaseDefinition,
+    turbulence: Option<&cfd_core::TurbulenceResult>,
+) -> Value {
+    match turbulence {
+        Some(t) => json!({
+            "model": "k_omega_sst",
+            "turbulence_intensity": case.turbulence_intensity,
+            "turbulent_viscosity_ratio": case.turbulent_viscosity_ratio,
+            "k_residual": t.k_residual,
+            "omega_residual": t.omega_residual,
+            "yplus": {
+                "faces": t.yplus.faces,
+                "min": t.yplus.min,
+                "mean": t.yplus.mean,
+                "max": t.yplus.max,
+            },
+            "nut_ratio_max": t.nut_ratio_max,
+            "nut_ratio_mean": t.nut_ratio_mean,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// Extra VTU cell fields for SST results (`k`/`omega`/`nut`).
+fn turbulence_fields(
+    turbulence: Option<&cfd_core::TurbulenceResult>,
+) -> Vec<(&'static str, &[f64])> {
+    match turbulence {
+        Some(t) => vec![("k", &t.k), ("omega", &t.omega), ("nut", &t.nut)],
+        None => Vec::new(),
+    }
 }
 
 /// Resolve the mesh path for a case: explicit `--mesh` wins; otherwise the
@@ -436,20 +473,39 @@ fn solve_transient_command(
     let mesh = &import.mesh;
     let reference_velocity = case.effective_reference_velocity();
     if let Some(path) = output {
-        cfd_io::write_vtu(Path::new(path), mesh, &result.u, &result.v, &result.p)?;
+        cfd_io::write_vtu_with_fields(
+            Path::new(path),
+            mesh,
+            &result.u,
+            &result.v,
+            &result.p,
+            &turbulence_fields(result.turbulence.as_ref()),
+        )?;
     }
     let mass = mass_balance(mesh, &result.face_flux);
     let mut wall_forces = serde_json::Map::new();
     for patch in mesh.patches() {
         if patch.bc.is_wall() {
-            let force = wall_force(
-                mesh,
-                &patch.name,
-                &result.u,
-                &result.v,
-                &result.p,
-                case.dynamic_viscosity,
-            )?;
+            let force = if result.turbulence.is_some() {
+                wall_force_turbulent(
+                    mesh,
+                    &patch.name,
+                    &result.u,
+                    &result.v,
+                    &result.p,
+                    case.density,
+                    case.dynamic_viscosity,
+                )?
+            } else {
+                wall_force(
+                    mesh,
+                    &patch.name,
+                    &result.u,
+                    &result.v,
+                    &result.p,
+                    case.dynamic_viscosity,
+                )?
+            };
             wall_forces.insert(
                 patch.name.clone(),
                 json!({
@@ -541,6 +597,7 @@ fn solve_transient_command(
             "outlet_flow": mass.outlet_flow,
         },
         "wall_forces": wall_forces,
+        "turbulence": turbulence_json(&case, result.turbulence.as_ref()),
         "force_patch": result.force_patch,
         "force_history": {
             "samples": result.force_history.len(),
@@ -613,21 +670,40 @@ fn solve(args: &[String]) -> CliResult<String> {
     let reference_velocity = case.effective_reference_velocity();
 
     if let Some(path) = output {
-        cfd_io::write_vtu(Path::new(path), mesh, &result.u, &result.v, &result.p)?;
+        cfd_io::write_vtu_with_fields(
+            Path::new(path),
+            mesh,
+            &result.u,
+            &result.v,
+            &result.p,
+            &turbulence_fields(result.turbulence.as_ref()),
+        )?;
     }
 
     let mass = mass_balance(mesh, &result.face_flux);
     let mut wall_forces = serde_json::Map::new();
     for patch in mesh.patches() {
         if patch.bc.is_wall() {
-            let force = wall_force(
-                mesh,
-                &patch.name,
-                &result.u,
-                &result.v,
-                &result.p,
-                case.dynamic_viscosity,
-            )?;
+            let force = if result.turbulence.is_some() {
+                wall_force_turbulent(
+                    mesh,
+                    &patch.name,
+                    &result.u,
+                    &result.v,
+                    &result.p,
+                    case.density,
+                    case.dynamic_viscosity,
+                )?
+            } else {
+                wall_force(
+                    mesh,
+                    &patch.name,
+                    &result.u,
+                    &result.v,
+                    &result.p,
+                    case.dynamic_viscosity,
+                )?
+            };
             wall_forces.insert(
                 patch.name.clone(),
                 json!({
@@ -646,18 +722,32 @@ fn solve(args: &[String]) -> CliResult<String> {
     let mut wall_torques = serde_json::Map::new();
     for patch in mesh.patches() {
         if patch.bc.is_wall() {
-            let torque = cfd_core::postprocess::wall_torque(
-                mesh,
-                &patch.name,
-                &result.u,
-                &result.v,
-                &result.p,
-                case.dynamic_viscosity,
-                cfd_core::postprocess::WallRotation {
-                    centre: case.mrf.as_ref().map(|m| m.centre).unwrap_or([0.0, 0.0]),
-                    omega: 0.0,
-                },
-            )?;
+            let rotation = cfd_core::postprocess::WallRotation {
+                centre: case.mrf.as_ref().map(|m| m.centre).unwrap_or([0.0, 0.0]),
+                omega: 0.0,
+            };
+            let torque = if result.turbulence.is_some() {
+                wall_torque_turbulent(
+                    mesh,
+                    &patch.name,
+                    &result.u,
+                    &result.v,
+                    &result.p,
+                    case.density,
+                    case.dynamic_viscosity,
+                    rotation,
+                )?
+            } else {
+                cfd_core::postprocess::wall_torque(
+                    mesh,
+                    &patch.name,
+                    &result.u,
+                    &result.v,
+                    &result.p,
+                    case.dynamic_viscosity,
+                    rotation,
+                )?
+            };
             wall_torques.insert(patch.name.clone(), json!(torque));
         }
     }
@@ -709,6 +799,7 @@ fn solve(args: &[String]) -> CliResult<String> {
             "outlet_flow": mass.outlet_flow,
         },
         "wall_forces": wall_forces,
+        "turbulence": turbulence_json(&case, result.turbulence.as_ref()),
         "output_vtu": output,
         "elapsed_seconds": elapsed,
     });

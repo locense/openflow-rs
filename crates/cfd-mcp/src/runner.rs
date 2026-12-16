@@ -352,12 +352,17 @@ pub fn start_case_with_initial(
             Ok(data) => {
                 // Persist the field next to case.toml/summary.json.
                 let vtu_path = work_dir.join("result.vtu");
-                if let Err(err) = cfd_io::write_vtu(
+                let turbulence_fields: Vec<(&str, &[f64])> = match &data.result.turbulence {
+                    Some(t) => vec![("k", &t.k), ("omega", &t.omega), ("nut", &t.nut)],
+                    None => Vec::new(),
+                };
+                if let Err(err) = cfd_io::write_vtu_with_fields(
                     &vtu_path,
                     &data.import.mesh,
                     &data.result.u,
                     &data.result.v,
                     &data.result.p,
+                    &turbulence_fields,
                 ) {
                     eprintln!(
                         "openflow-mcp: failed to write {}: {err}",

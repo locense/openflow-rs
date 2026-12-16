@@ -21,6 +21,7 @@ pub use mesh::{
     MeshFormat,
 };
 pub use vtk::{
-    render_pvd, render_vtk_legacy, render_vtu, snapshot_file_name, write_pvd, write_vtk_legacy,
-    write_vtu, PvdEntry,
+    render_pvd, render_vtk_legacy, render_vtk_legacy_with_fields, render_vtu,
+    render_vtu_with_fields, snapshot_file_name, write_pvd, write_vtk_legacy,
+    write_vtk_legacy_with_fields, write_vtu, write_vtu_with_fields, PvdEntry,
 };

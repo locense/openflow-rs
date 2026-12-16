@@ -46,6 +46,10 @@ pub enum RenderKind {
     /// Pump performance curve Q-H-eta over several MRF cases (Phase 8;
     /// needs `case_ids`, not a single case).
     PerformanceCurve,
+    /// Eddy-viscosity ratio mu_t/mu field (Phase 9 SST cases).
+    Nut,
+    /// Wall y+ diagnostic scatter (Phase 9 SST cases).
+    Yplus,
 }
 
 impl RenderKind {
@@ -61,6 +65,8 @@ impl RenderKind {
             "force_history" => Some(Self::ForceHistory),
             "animation" => Some(Self::Animation),
             "performance_curve" => Some(Self::PerformanceCurve),
+            "nut" => Some(Self::Nut),
+            "yplus" => Some(Self::Yplus),
             _ => None,
         }
     }
@@ -77,6 +83,8 @@ impl RenderKind {
             Self::ForceHistory => "force_history",
             Self::Animation => "animation",
             Self::PerformanceCurve => "performance_curve",
+            Self::Nut => "nut",
+            Self::Yplus => "yplus",
         }
     }
 }
@@ -128,7 +136,8 @@ pub struct RenderCaseParams {
     #[serde(default)]
     pub case_ids: Option<Vec<String>>,
     /// velocity / pressure / streamlines / residuals / centerline /
-    /// vorticity / force_history / animation / performance_curve.
+    /// vorticity / force_history / animation / performance_curve /
+    /// nut (mu_t/mu, SST) / yplus (wall y+ diagnostic, SST).
     pub kind: String,
     /// Explicit output path (default `<case work_dir>/render_<kind>.png`,
     /// or `.gif` for animation).
@@ -250,7 +259,7 @@ pub fn render_case_blocking(
 ) -> McpResult<Value> {
     let kind = RenderKind::from_name(&params.kind).ok_or_else(|| {
         McpError::InvalidConfig(format!(
-            "unknown render kind `{}` (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation/performance_curve)",
+            "unknown render kind `{}` (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation/performance_curve/nut/yplus)",
             params.kind
         ))
     })?;
@@ -418,6 +427,29 @@ pub fn render_case_blocking(
                 "samples": sample_field(mesh, &result.u, &result.v, &result.p, &points)?,
             });
         }
+        RenderKind::Yplus => {
+            let turbulence = result.turbulence.as_ref().ok_or_else(|| {
+                McpError::InvalidConfig(
+                    "yplus render needs a k_omega_sst case (laminar case has no y+)".to_owned(),
+                )
+            })?;
+            let mut centres = Vec::new();
+            let mut values = Vec::new();
+            for (fi, face) in mesh.faces().iter().enumerate() {
+                if face.patch.is_some() && turbulence.wall_yplus[fi] > 0.0 {
+                    centres.push(face.centre);
+                    values.push(turbulence.wall_yplus[fi]);
+                }
+            }
+            payload["wall_centres"] = json!(centres);
+            payload["wall_yplus"] = json!(values);
+            payload["yplus_stats"] = json!({
+                "faces": turbulence.yplus.faces,
+                "min": turbulence.yplus.min,
+                "mean": turbulence.yplus.mean,
+                "max": turbulence.yplus.max,
+            });
+        }
         _ => {
             payload["nodes"] = json!(mesh.nodes());
             payload["triangles"] = json!(triangles);
@@ -429,6 +461,19 @@ pub fn render_case_blocking(
             if kind == RenderKind::Vorticity {
                 payload["vorticity"] =
                     json!(cell_vorticity(mesh, &result.u, &result.v, &result.p)?);
+            }
+            if kind == RenderKind::Nut {
+                let turbulence = result.turbulence.as_ref().ok_or_else(|| {
+                    McpError::InvalidConfig(
+                        "nut render needs a k_omega_sst case (laminar case has no eddy viscosity)"
+                            .to_owned(),
+                    )
+                })?;
+                let ratio = record.definition.density / record.definition.dynamic_viscosity;
+                payload["nut_ratio"] =
+                    json!(turbulence.nut.iter().map(|n| n * ratio).collect::<Vec<_>>());
+                payload["nut_ratio_max"] = json!(turbulence.nut_ratio_max);
+                payload["nut_ratio_mean"] = json!(turbulence.nut_ratio_mean);
             }
         }
     }
@@ -771,6 +816,21 @@ def main():
         ax.set_ylabel("normalised residual")
         ax.grid(True, which="both", alpha=0.3)
         ax.legend()
+    elif kind == "yplus":
+        centres = np.array(data["wall_centres"], dtype=float)
+        values = np.array(data["wall_yplus"], dtype=float)
+        stats = data["yplus_stats"]
+        scatter = ax.scatter(centres[:, 0], centres[:, 1], c=values, s=14,
+                             cmap="viridis", norm=matplotlib.colors.LogNorm(
+                                 vmin=max(values.min(), 1e-3),
+                                 vmax=max(values.max(), 1e-2)))
+        fig.colorbar(scatter, ax=ax, label="wall y+ (log scale)")
+        ax.set_xlabel("x")
+        ax.set_ylabel("y")
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_title("%s (y+ min %.3g mean %.3g max %.3g, %d faces)" % (
+            data["title"], stats["min"], stats["mean"], stats["max"],
+            stats["faces"]))
     elif kind == "centerline":
         samples = data["centerline"]["samples"]
         ax.plot([s["x"] for s in samples], [s["u"] for s in samples], label="u")
@@ -799,6 +859,15 @@ def main():
             label = "pressure (clipped %.0f%%-%.0f%% percentile)" % (lo_pct, hi_pct)
             clip_info = {"vmin": float(vmin), "vmax": float(vmax),
                          "lower_percentile": lo_pct, "upper_percentile": hi_pct}
+        elif kind == "nut":
+            values = np.array(data["nut_ratio"], dtype=float)
+            vmin = 0.0
+            vmax = float(np.percentile(values, hi_pct))
+            cmap = "viridis"
+            label = ("eddy viscosity ratio mu_t/mu (clipped %.0f%% percentile, "
+                     "max %.4g mean %.4g)") % (
+                         hi_pct, data["nut_ratio_max"], data["nut_ratio_mean"])
+            clip_info = {"vmin": vmin, "vmax": vmax, "upper_percentile": hi_pct}
         elif kind == "vorticity":
             values = np.array(data["vorticity"], dtype=float)
             bound = float(np.percentile(np.abs(values), hi_pct))
@@ -837,7 +906,7 @@ def main():
         ax.set_xlabel("x")
         ax.set_ylabel("y")
         ax.set_aspect("equal", adjustable="box")
-    if kind not in ("residuals", "centerline", "force_history"):
+    if kind not in ("residuals", "centerline", "force_history", "yplus"):
         ax.set_title(data["title"])
     elif kind == "residuals":
         ax.set_title(data["title"])

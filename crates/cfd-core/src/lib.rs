@@ -32,10 +32,11 @@ pub mod simple;
 pub mod solve_control;
 pub mod structured;
 pub mod transient;
+pub mod turbulence;
 
 pub use case::{
     BoundaryKind, BoundaryPatchDefinition, CaseDefinition, InletProfileKind, MrfSettings,
-    SolverKind, TimeScheme,
+    SolverKind, TimeScheme, TurbulenceModel,
 };
 pub use error::{CoreError, CoreResult};
 pub use linalg::{AmgPreconditioner, PreconditionerKind, AMG_AUTO_THRESHOLD};
@@ -49,3 +50,4 @@ pub use transient::{
     bdf_coefficients, bdf_coefficients_variable, solve_transient, BdfCoefficients, ForceSample,
     SnapshotCallback, SnapshotView, StepDiagnostics, TransientConfig, TransientResult,
 };
+pub use turbulence::{SstConfig, TurbulenceResult, YPlusStats};

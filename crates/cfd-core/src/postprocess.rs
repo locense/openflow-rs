@@ -13,6 +13,7 @@
 use crate::error::{CoreError, CoreResult};
 use crate::mesh::{BoundaryCondition, UnstructuredMesh};
 use crate::simple::BackflowDiagnostics;
+use crate::turbulence::wall_treatment;
 
 /// Force decomposition on a wall patch (fluid acting on the wall).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -127,6 +128,167 @@ pub fn wall_force(
         out.pressure_force[1] + out.viscous_force[1],
     ];
     Ok(out)
+}
+
+/// Effective wall shear vector under the SST automatic wall
+/// treatment: magnitude `rho u_tau^2` (Spalding law) along the
+/// tangential relative motion. Reduces to the molecular finite
+/// difference in the viscous sublayer.
+#[allow(clippy::too_many_arguments)]
+fn turbulent_wall_shear(
+    density: f64,
+    viscosity: f64,
+    cell_velocity: [f64; 2],
+    wall_velocity: [f64; 2],
+    face_centre: [f64; 2],
+    cell_centre: [f64; 2],
+    sf: [f64; 2],
+    area: f64,
+) -> [f64; 2] {
+    let n = [sf[0] / area, sf[1] / area];
+    let d_perp = ((face_centre[0] - cell_centre[0]) * n[0]
+        + (face_centre[1] - cell_centre[1]) * n[1])
+        .abs()
+        .max(1.0e-14);
+    let rel = [
+        cell_velocity[0] - wall_velocity[0],
+        cell_velocity[1] - wall_velocity[1],
+    ];
+    let rel_n = rel[0] * n[0] + rel[1] * n[1];
+    let rel_parallel = [rel[0] - rel_n * n[0], rel[1] - rel_n * n[1]];
+    let speed = (rel_parallel[0].powi(2) + rel_parallel[1].powi(2)).sqrt();
+    if speed <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let (u_tau, _y_plus, _omega_w, _mu_wall) = wall_treatment(speed, d_perp, density, viscosity);
+    let tau = density * u_tau * u_tau;
+    [tau * rel_parallel[0] / speed, tau * rel_parallel[1] / speed]
+}
+
+/// Like [`wall_force`], with SST automatic-wall-treatment shear
+/// (Phase 9). Pressure part and sign conventions are unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn wall_force_turbulent(
+    mesh: &UnstructuredMesh,
+    patch_name: &str,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    density: f64,
+    viscosity: f64,
+) -> CoreResult<WallForce> {
+    let patch = mesh.patch_index(patch_name).ok_or_else(|| {
+        CoreError::Numerical(format!("wall_force: no patch named `{patch_name}`"))
+    })?;
+    if !mesh.patches()[patch].bc.is_wall() {
+        return Err(CoreError::Numerical(format!(
+            "wall_force: patch `{patch_name}` is not a wall"
+        )));
+    }
+    let mut out = WallForce::default();
+    for &fi in mesh.patch_faces(patch) {
+        let face = &mesh.faces()[fi];
+        let owner = face.owner;
+        out.pressure_force[0] += p[owner] * face.sf[0];
+        out.pressure_force[1] += p[owner] * face.sf[1];
+        let wall_velocity = mesh.patches()[patch]
+            .bc
+            .velocity_at(face.centre)
+            .unwrap_or([0.0, 0.0]);
+        let mut tau = turbulent_wall_shear(
+            density,
+            viscosity,
+            [u[owner], v[owner]],
+            wall_velocity,
+            face.centre,
+            mesh.cell_centres()[owner],
+            face.sf,
+            face.area,
+        );
+        if let BoundaryCondition::RotatingWall { centre, omega } = mesh.patches()[patch].bc {
+            let r = [face.centre[0] - centre[0], face.centre[1] - centre[1]];
+            let r_norm = (r[0] * r[0] + r[1] * r[1]).sqrt();
+            if r_norm > 0.0 {
+                tau[0] -= viscosity * omega * (-r[1] / r_norm);
+                tau[1] -= viscosity * omega * (r[0] / r_norm);
+            }
+        }
+        out.viscous_force[0] += tau[0] * face.area;
+        out.viscous_force[1] += tau[1] * face.area;
+    }
+    out.force = [
+        out.pressure_force[0] + out.viscous_force[0],
+        out.pressure_force[1] + out.viscous_force[1],
+    ];
+    Ok(out)
+}
+
+/// Like [`wall_torque`], with SST automatic-wall-treatment shear.
+/// The `-mu * omega` curvature correction is kept with the molecular
+/// viscosity so force/torque stay consistent with the laminar path.
+#[allow(clippy::too_many_arguments)]
+pub fn wall_torque_turbulent(
+    mesh: &UnstructuredMesh,
+    patch_name: &str,
+    u: &[f64],
+    v: &[f64],
+    p: &[f64],
+    density: f64,
+    viscosity: f64,
+    rotation: WallRotation,
+) -> CoreResult<f64> {
+    let patch = mesh.patch_index(patch_name).ok_or_else(|| {
+        CoreError::Numerical(format!("wall_torque: no patch named `{patch_name}`"))
+    })?;
+    if !mesh.patches()[patch].bc.is_wall() {
+        return Err(CoreError::Numerical(format!(
+            "wall_torque: patch `{patch_name}` is not a wall"
+        )));
+    }
+    let (centre, omega) = match mesh.patches()[patch].bc {
+        BoundaryCondition::RotatingWall {
+            centre: bc_centre,
+            omega: bc_omega,
+        } if rotation.omega == 0.0 => (bc_centre, bc_omega),
+        _ => (rotation.centre, rotation.omega),
+    };
+    let wall_velocity = match mesh.patches()[patch].bc {
+        BoundaryCondition::Wall { velocity } => velocity,
+        _ => [0.0, 0.0],
+    };
+    let mut torque = 0.0;
+    for &fi in mesh.patch_faces(patch) {
+        let face = &mesh.faces()[fi];
+        let owner = face.owner;
+        let r = [face.centre[0] - centre[0], face.centre[1] - centre[1]];
+        let r_norm = (r[0] * r[0] + r[1] * r[1]).sqrt();
+        let u_wall = if omega != 0.0 {
+            [-omega * r[1], omega * r[0]]
+        } else {
+            wall_velocity
+        };
+        let mut tau = turbulent_wall_shear(
+            density,
+            viscosity,
+            [u[owner], v[owner]],
+            u_wall,
+            face.centre,
+            mesh.cell_centres()[owner],
+            face.sf,
+            face.area,
+        );
+        if omega != 0.0 && r_norm > 0.0 {
+            let tangent = [-r[1] / r_norm, r[0] / r_norm];
+            tau[0] -= viscosity * omega * tangent[0];
+            tau[1] -= viscosity * omega * tangent[1];
+        }
+        let force = [
+            p[owner] * face.sf[0] + tau[0] * face.area,
+            p[owner] * face.sf[1] + tau[1] * face.area,
+        ];
+        torque += r[0] * force[1] - r[1] * force[0];
+    }
+    Ok(torque)
 }
 
 /// Rigid rotation of a wall patch about a centre (Phase 5 MRF interface).

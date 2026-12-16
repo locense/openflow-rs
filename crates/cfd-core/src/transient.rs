@@ -39,6 +39,9 @@ use crate::simple::{
     InletProfile, Residuals, SteadyConfig, Workspace,
 };
 use crate::solve_control::{SolveControl, SolveProgress};
+use crate::turbulence::{
+    solve_scalars, SstConfig, SstState, TransientScalarTerm, TurbulenceResult,
+};
 
 /// BDF coefficients for one step: the discrete time derivative is
 /// `(a0 u^{n+1} - b1 u^n + b2 u^{n-1}) / dt`.
@@ -204,6 +207,10 @@ pub struct TransientConfig {
     /// Maximum per-step `dt` growth factor (shrinkage limited to its
     /// reciprocal).
     pub max_growth_factor: f64,
+    /// Optional k-omega SST closure (Phase 9): scalars are solved
+    /// segregated each PIMPLE outer iteration with the same BDF
+    /// time term as momentum. `None` = laminar.
+    pub turbulence: Option<SstConfig>,
     /// Prescribed variable step sequence (Phase 7, validation/replay):
     /// when set, steps follow this list exactly (its sum must equal
     /// `end_time`), BDF2 uses the strict variable-step coefficients,
@@ -238,6 +245,7 @@ impl Default for TransientConfig {
             snapshot_interval: None,
             force_patch: None,
             mrf: None,
+            turbulence: None,
             num_threads: 0,
             adaptive_dt: false,
             target_cfl: 1.0,
@@ -284,6 +292,7 @@ impl TransientConfig {
             min_dt: case.min_dt,
             max_dt: case.max_dt,
             max_growth_factor: case.max_growth_factor,
+            turbulence: SstConfig::from_case(case),
             ..Self::default()
         })
     }
@@ -326,6 +335,7 @@ impl TransientConfig {
             initial_field: None,
             pseudo_transient_cfl: None,
             mrf: self.mrf.clone(),
+            turbulence: self.turbulence,
             num_threads: self.num_threads,
         }
     }
@@ -517,6 +527,8 @@ pub struct TransientResult {
     pub dt_min: f64,
     /// Largest time step taken [s].
     pub dt_max: f64,
+    /// Final k-omega SST fields/diagnostics (`None` laminar).
+    pub turbulence: Option<TurbulenceResult>,
 }
 
 /// `delta_f = F_f - rho * interp(u)_f . Sf` per face (Choi correction
@@ -672,6 +684,10 @@ fn solve_transient_inner(
     };
 
     let mut ws = Workspace::new(mesh, par)?;
+    let mut sst_state = match config.turbulence {
+        Some(sst) => Some(SstState::new(mesh, &steady, sst, &par, None)?),
+        None => None,
+    };
     let mut u = vec![config.initial_velocity[0]; n];
     let mut v = vec![config.initial_velocity[1]; n];
     if let Some(field) = &config.initial_field {
@@ -705,6 +721,15 @@ fn solve_transient_inner(
             }
         };
     }
+    let (mut k_old, mut k_old2, mut omega_old, mut omega_old2) = match &sst_state {
+        Some(state) => (
+            state.k.clone(),
+            state.k.clone(),
+            state.omega.clone(),
+            state.omega.clone(),
+        ),
+        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+    };
     let mut delta_old = vec![0.0; mesh.n_faces()];
     let mut delta_old2 = vec![0.0; mesh.n_faces()];
     flux_delta(
@@ -842,7 +867,19 @@ fn solve_transient_inner(
                 &par,
             );
 
-            assemble_momentum(mesh, &steady, &mut ws, &p, &face_flux, &u, &v);
+            if let Some(state) = &mut sst_state {
+                state.refresh(mesh, &steady, &ws, &u, &v);
+            }
+            let (mu_eff, wall_mu) = match &sst_state {
+                Some(state) => (
+                    Some(state.mu_eff.as_slice()),
+                    Some(state.wall_mu.as_slice()),
+                ),
+                None => (None, None),
+            };
+            assemble_momentum(
+                mesh, &steady, &mut ws, &p, &face_flux, &u, &v, mu_eff, wall_mu,
+            );
             // BDF time term: diag += a0 rho V / dt,
             // rhs += rho V (b1 u^n - b2 u^{n-1}) / dt.
             for i in 0..n {
@@ -875,7 +912,10 @@ fn solve_transient_inner(
             }
             let momentum_u = res_u / mom_scale.max(1.0e-300);
             let momentum_v = res_v / mom_scale.max(1.0e-300);
-            let overall = continuity.max(momentum_u).max(momentum_v);
+            let mut overall = continuity.max(momentum_u).max(momentum_v);
+            if let Some(state) = &sst_state {
+                overall = overall.max(state.k_residual).max(state.omega_residual);
+            }
             step_residuals = Residuals {
                 iteration: step,
                 continuity,
@@ -980,6 +1020,28 @@ fn solve_transient_inner(
                     *pi -= mean;
                 }
             }
+            if let Some(state) = &mut sst_state {
+                let term = TransientScalarTerm {
+                    dt,
+                    a0: bdf.a0,
+                    b1: bdf.b1,
+                    b2: bdf.b2,
+                    k_old: &k_old,
+                    k_old2: &k_old2,
+                    omega_old: &omega_old,
+                    omega_old2: &omega_old2,
+                };
+                solve_scalars(
+                    mesh,
+                    &steady,
+                    &mut ws,
+                    state,
+                    &u,
+                    &v,
+                    &face_flux,
+                    Some(&term),
+                )?;
+            }
         }
 
         total_outer += outer_done;
@@ -1052,6 +1114,12 @@ fn solve_transient_inner(
         v_old2.copy_from_slice(&v_old);
         u_old.copy_from_slice(&u);
         v_old.copy_from_slice(&v);
+        if let Some(state) = &sst_state {
+            k_old2.copy_from_slice(&k_old);
+            omega_old2.copy_from_slice(&omega_old);
+            k_old.copy_from_slice(&state.k);
+            omega_old.copy_from_slice(&state.omega);
+        }
 
         dt_min_taken = dt_min_taken.min(dt);
         dt_max_taken = dt_max_taken.max(dt);
@@ -1071,6 +1139,14 @@ fn solve_transient_inner(
     let n_steps = step;
 
     let backflow = backflow_diagnostics(mesh, &face_flux);
+    // Final unrelaxed SST refresh so reported nut/y+ match the fields.
+    let turbulence = match &mut sst_state {
+        Some(state) => {
+            state.refresh(mesh, &steady, &ws, &u, &v);
+            Some(state.result(mesh, &steady))
+        }
+        None => None,
+    };
     Ok(TransientResult {
         u,
         v,
@@ -1105,6 +1181,7 @@ fn solve_transient_inner(
             dt_initial
         },
         dt_max: dt_max_taken,
+        turbulence,
     })
 }
 

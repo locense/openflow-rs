@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cfd_core::postprocess::{wall_force, wall_torque, WallRotation};
+use cfd_core::postprocess::WallRotation;
 use cfd_core::{
     BoundaryKind, BoundaryPatchDefinition, CaseDefinition, InletProfileKind, MrfSettings,
     SolverKind, TimeScheme,
@@ -284,6 +284,12 @@ pub struct CaseParams {
     pub reference_length: Option<f64>,
     /// Reference velocity (default: inlet velocity magnitude).
     pub reference_velocity: Option<f64>,
+    /// laminar (default) / k_omega_sst (Menter SST, Phase 9).
+    pub turbulence_model: Option<String>,
+    /// Inlet turbulence intensity I (SST only, default 0.05).
+    pub turbulence_intensity: Option<f64>,
+    /// Inlet eddy-viscosity ratio mu_t/mu (SST only, default 10).
+    pub turbulent_viscosity_ratio: Option<f64>,
 }
 
 impl CaseParams {
@@ -461,6 +467,23 @@ impl CaseParams {
         }
         if self.reference_velocity.is_some() {
             case.reference_velocity = self.reference_velocity;
+        }
+        if let Some(model) = self.turbulence_model.as_deref() {
+            case.turbulence_model = match model {
+                "laminar" => cfd_core::TurbulenceModel::Laminar,
+                "k_omega_sst" => cfd_core::TurbulenceModel::KOmegaSst,
+                other => {
+                    return Err(McpError::InvalidConfig(format!(
+                        "turbulence_model must be laminar|k_omega_sst, got `{other}`"
+                    )));
+                }
+            };
+        }
+        if let Some(value) = self.turbulence_intensity {
+            case.turbulence_intensity = value;
+        }
+        if let Some(value) = self.turbulent_viscosity_ratio {
+            case.turbulent_viscosity_ratio = value;
         }
         case.normalize();
         case.validate()?;
@@ -1097,13 +1120,11 @@ impl OpenFlowMcp {
                     continue;
                 }
             }
-            let force = wall_force(
+            let force = crate::state::result_wall_force(
+                &record.definition,
                 mesh,
+                &data.result,
                 &patch.name,
-                &data.result.u,
-                &data.result.v,
-                &data.result.p,
-                record.definition.dynamic_viscosity,
             )
             .map_err(|e| to_error_data(McpError::Core(e)))?;
             patches.insert(
@@ -1179,13 +1200,11 @@ impl OpenFlowMcp {
             .unwrap_or([0.0, 0.0]);
         let omega = params.omega.unwrap_or(0.0);
         let multiplier = params.symmetry_multiplier.unwrap_or(1.0);
-        let torque = wall_torque(
+        let torque = crate::state::result_wall_torque(
+            &record.definition,
             &data.import.mesh,
+            &data.result,
             &params.patch,
-            &data.result.u,
-            &data.result.v,
-            &data.result.p,
-            record.definition.dynamic_viscosity,
             WallRotation { centre, omega },
         )
         .map_err(|e| to_error_data(McpError::Core(e)))?;
@@ -1361,21 +1380,27 @@ impl OpenFlowMcp {
                 })).collect::<Vec<_>>(),
             }));
         }
+        let turbulence_fields: Vec<(&str, &[f64])> = match &data.result.turbulence {
+            Some(t) => vec![("k", &t.k), ("omega", &t.omega), ("nut", &t.nut)],
+            None => Vec::new(),
+        };
         let write_result = if format == "vtu" {
-            cfd_io::write_vtu(
+            cfd_io::write_vtu_with_fields(
                 &output_path,
                 &data.import.mesh,
                 &data.result.u,
                 &data.result.v,
                 &data.result.p,
+                &turbulence_fields,
             )
         } else {
-            cfd_io::write_vtk_legacy(
+            cfd_io::write_vtk_legacy_with_fields(
                 &output_path,
                 &data.import.mesh,
                 &data.result.u,
                 &data.result.v,
                 &data.result.p,
+                &turbulence_fields,
             )
         };
         write_result.map_err(|e| to_error_data(McpError::Io(e)))?;
@@ -1598,6 +1623,11 @@ impl OpenFlowMcp {
                                     u: data.result.u.clone(),
                                     v: data.result.v.clone(),
                                     p: data.result.p.clone(),
+                                    turbulence: data
+                                        .result
+                                        .turbulence
+                                        .as_ref()
+                                        .map(|t| (t.k.clone(), t.omega.clone())),
                                 },
                             ));
                         }
@@ -1706,8 +1736,8 @@ impl OpenFlowMcp {
 
 #[tool_handler(
     name = "openflow-rs",
-    version = "0.8.5",
-    instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/query_wall_torque/sample_line/render_case_result. Steady, transient PIMPLE (Phase 4) and MRF rotating-zone (Phase 5, incl. impeller) implemented."
+    version = "0.9.0",
+    instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/query_wall_torque/sample_line/render_case_result. Steady, transient PIMPLE, MRF rotating-zone (incl. impeller), parameter sweep/performance curve, and Menter k-omega SST turbulence (turbulence_model=k_omega_sst, render nut/yplus) implemented."
 )]
 impl ServerHandler for OpenFlowMcp {
     fn get_info(&self) -> ServerConfig {
@@ -1720,7 +1750,8 @@ impl ServerHandler for OpenFlowMcp {
                 "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> \
                  start_simulation (async, progress/cancel) -> query_wall_forces / \
                  query_wall_torque / sample_line / render_case_result. Steady, \
-                 transient PIMPLE (Phase 4) and MRF (Phase 5) implemented.",
+                 transient PIMPLE, MRF impellers, parameter sweep, and \
+                 k-omega SST turbulence (render nut/yplus) implemented.",
             )
     }
 }
