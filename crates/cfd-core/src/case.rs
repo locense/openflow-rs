@@ -217,8 +217,16 @@ pub struct CaseDefinition {
     pub inlet_velocity: [f64; 2],
     /// Relative tolerance of the inner pressure PCG iterations.
     pub pressure_inner_tolerance: f64,
-    /// Pressure preconditioner: IC(0) (default) or Jacobi (comparison).
+    /// Pressure preconditioner: `auto` (default; IC(0) on small
+    /// meshes, aggregation AMG at/above 8k cells), `ic0`, `amg`, or
+    /// `jacobi` (comparison).
     pub pressure_preconditioner: PreconditionerKind,
+    /// Solver worker threads (rayon). `None` = auto
+    /// (`min(available cores, 2)`, measured optimum for the
+    /// memory-bound operators); `1` forces the serial path.
+    /// Small meshes stay serial regardless (parallel threshold).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_threads: Option<usize>,
     /// Momentum under-relaxation factor (SIMPLE/PIMPLE).
     pub momentum_under_relaxation: f64,
     /// Pressure under-relaxation factor (SIMPLE/PIMPLE).
@@ -240,6 +248,24 @@ pub struct CaseDefinition {
     /// End time [s] (required for transient cases).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_time: Option<f64>,
+    /// Adaptive time stepping (transient): adjust `dt` each step
+    /// towards `target_cfl` with strict variable-step BDF2
+    /// coefficients. `time_step` is then the initial step.
+    #[serde(default)]
+    pub adaptive_dt: bool,
+    /// Target maximum cell CFL for adaptive stepping (default 1.0).
+    #[serde(default = "default_target_cfl")]
+    pub target_cfl: f64,
+    /// Minimum adaptive time step [s] (`None` = `time_step / 100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_dt: Option<f64>,
+    /// Maximum adaptive time step [s] (`None` = `10 * time_step`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dt: Option<f64>,
+    /// Maximum per-step growth factor of adaptive `dt` (default 1.2;
+    /// shrinkage is limited to its reciprocal).
+    #[serde(default = "default_max_growth_factor")]
+    pub max_growth_factor: f64,
     /// Snapshot interval [s] for transient cases (`None` = no snapshots;
     /// snapshots at t=0, every interval rounded to whole steps, and the
     /// final step, exported as `.pvd` + `step_XXXX.vtu`).
@@ -268,6 +294,14 @@ pub struct CaseDefinition {
     pub reference_velocity: Option<f64>,
 }
 
+fn default_target_cfl() -> f64 {
+    1.0
+}
+
+fn default_max_growth_factor() -> f64 {
+    1.2
+}
+
 impl Default for CaseDefinition {
     fn default() -> Self {
         Self {
@@ -278,7 +312,8 @@ impl Default for CaseDefinition {
             dynamic_viscosity: 0.01,
             inlet_velocity: [1.0, 0.0],
             pressure_inner_tolerance: 0.05,
-            pressure_preconditioner: PreconditionerKind::Ic0,
+            pressure_preconditioner: PreconditionerKind::Auto,
+            num_threads: None,
             momentum_under_relaxation: 0.7,
             pressure_under_relaxation: 0.3,
             limiter_k: None,
@@ -287,6 +322,11 @@ impl Default for CaseDefinition {
             time_scheme: TimeScheme::Bdf2,
             time_step: None,
             end_time: None,
+            adaptive_dt: false,
+            target_cfl: 1.0,
+            min_dt: None,
+            max_dt: None,
+            max_growth_factor: 1.2,
             snapshot_interval: None,
             force_patch: None,
             initial_velocity: None,
@@ -433,6 +473,32 @@ impl CaseDefinition {
                     "initial_velocity",
                     "components must be finite",
                 ));
+            }
+        }
+        if let Some(threads) = self.num_threads {
+            if threads == 0 || threads > 64 {
+                return Err(CoreError::invalid_case(
+                    "num_threads",
+                    format!("must be in 1..=64, got {threads}"),
+                ));
+            }
+        }
+        positive("target_cfl", self.target_cfl)?;
+        if !(self.max_growth_factor.is_finite() && self.max_growth_factor >= 1.0) {
+            return Err(CoreError::invalid_case(
+                "max_growth_factor",
+                format!("must be finite and >= 1, got {}", self.max_growth_factor),
+            ));
+        }
+        if let Some(min_dt) = self.min_dt {
+            positive("min_dt", min_dt)?;
+        }
+        if let Some(max_dt) = self.max_dt {
+            positive("max_dt", max_dt)?;
+        }
+        if let (Some(min_dt), Some(max_dt)) = (self.min_dt, self.max_dt) {
+            if max_dt < min_dt {
+                return Err(CoreError::invalid_case("max_dt", "must be >= min_dt"));
             }
         }
         positive("reference_length", self.reference_length)?;

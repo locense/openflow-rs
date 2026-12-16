@@ -14,3 +14,4 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
+rayon.workspace = true

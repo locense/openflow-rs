@@ -211,6 +211,15 @@ fn inspect_mesh(args: &[String]) -> CliResult<String> {
     serde_json::to_string_pretty(&summary).map_err(|err| CliError::Serialize(err.to_string()))
 }
 
+/// `OPENFLOW_THREADS` environment override (Phase 7), applied when
+/// the case does not set `num_threads` explicitly.
+fn env_threads() -> Option<usize> {
+    std::env::var("OPENFLOW_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+}
+
 /// Resolve the mesh path for a case: explicit `--mesh` wins; otherwise the
 /// case `mesh_path`, resolved relative to the case file directory.
 fn resolve_mesh_path(
@@ -266,6 +275,11 @@ pub fn run_steady_case(case_path: &Path, mesh_arg: Option<&str>) -> CliResult<St
         initial_velocity: case.initial_velocity.unwrap_or(case.inlet_velocity),
         ..SteadyConfig::from_case(&case, reference_velocity)
     };
+    if case.num_threads.is_none() {
+        if let Some(threads) = env_threads() {
+            config.num_threads = threads;
+        }
+    }
     config.attach_inlet_profiles(mesh, &case);
     config.attach_mrf(mesh, &case)?;
     let control = SolveControl::new();
@@ -317,6 +331,11 @@ pub fn run_transient_case(
     let mesh_path = resolve_mesh_path(case_path, &case, mesh_arg)?;
     let import = cfd_io::read_gmsh_msh(&mesh_path, &case)?;
     let mut config = TransientConfig::from_case(&case)?;
+    if case.num_threads.is_none() {
+        if let Some(threads) = env_threads() {
+            config.num_threads = threads;
+        }
+    }
     config.attach_inlet_profiles(&import.mesh, &case);
     config.attach_mrf(&import.mesh, &case)?;
 
@@ -494,6 +513,19 @@ fn solve_transient_command(
         "pressure_inner_iterations": result.pressure_inner_iterations,
         "momentum_inner_iterations": result.momentum_inner_iterations,
         "non_orthogonal_correctors_used": result.non_orthogonal_correctors_used,
+        "performance": {
+            "threads_used": result.threads_used,
+            "preconditioner_used": format!("{:?}", result.preconditioner_used).to_lowercase(),
+            "amg_levels": result.amg_levels,
+            "amg_memory_bytes": result.amg_memory_bytes,
+            "amg_builds": result.amg_builds,
+            "amg_build_seconds": result.amg_build_seconds,
+        },
+        "adaptive_dt": result.adaptive_dt,
+        "dt_min": result.dt_min,
+        "dt_max": result.dt_max,
+        "dt_history": result.step_history.iter().map(|s| s.dt).collect::<Vec<_>>(),
+        "cfl_history": result.step_history.iter().map(|s| s.cfl_max).collect::<Vec<_>>(),
         "backflow": {
             "outlet_faces": result.backflow.outlet_faces,
             "backflow_faces": result.backflow.backflow_faces,
@@ -655,6 +687,14 @@ fn solve(args: &[String]) -> CliResult<String> {
         "pressure_inner_iterations": result.pressure_inner_iterations,
         "momentum_inner_iterations": result.momentum_inner_iterations,
         "non_orthogonal_correctors_used": result.non_orthogonal_correctors_used,
+        "performance": {
+            "threads_used": result.threads_used,
+            "preconditioner_used": format!("{:?}", result.preconditioner_used).to_lowercase(),
+            "amg_levels": result.amg_levels,
+            "amg_memory_bytes": result.amg_memory_bytes,
+            "amg_builds": result.amg_builds,
+            "amg_build_seconds": result.amg_build_seconds,
+        },
         "backflow": {
             "outlet_faces": result.backflow.outlet_faces,
             "backflow_faces": result.backflow.backflow_faces,

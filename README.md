@@ -1,9 +1,11 @@
 # openflow-rs
 
 开源 2D 有限体积法（FVM）流体仿真软件：**纯 Rust 数值内核 + Fluent 级工程验证 +
-SolidCraft 式 AI 闭环 MCP 控制架构**。**当前版本 v0.7.1**（Phase 0–5 于 v0.7.0 收官：
+SolidCraft 式 AI 闭环 MCP 控制架构**。**当前版本 v0.8.0**（Phase 0–5 于 v0.7.0 收官：
 稳态/瞬态求解器、卡门涡街动画、旋转机械 MRF 离心叶轮与完整 MCP 工具链；
-Phase 6 补齐开源展示、多算例对比、二进制网格与多入口剖面）。
+Phase 6 补齐开源展示、多算例对比、二进制网格与多入口剖面；
+Phase 7 求解器性能与时间积分升级：rayon 多核并行、平滑聚合 AMG 预条件器、
+自适应时间步 + 严格变步长 BDF2）。
 
 ![卡门涡街涡量动画（圆柱 Re=100，St=0.1648，平均 Cd=1.355，Cl 幅值 0.330）](figures/phase4_karman.gif)
 
@@ -34,6 +36,11 @@ Re=40 时 Cd=1.560、Lw/D=2.307。*
   stdout 纯 JSON-RPC；Gmsh 划网格与 matplotlib 出图统一 Python 子进程。
 - **基础 IO**：Gmsh `.msh` 4.1 ASCII + **二进制**解析（同等校验）、多入口各自独立
   速度/剖面（均匀/抛物线/径向）、VTK/VTU/PVD 导出、`case.toml`/JSON 声明式配置。
+- **性能（Phase 7）**：rayon 多核并行（SpMV/LSQ 梯度/限制器/Rhie-Chow/归约，粗分块
+  避免 fork/join 开销，小网格自动串行）、平滑聚合 AMG 压力预条件器
+  （`pressure_preconditioner = "auto"|"ic0"|"amg"|"jacobi"`，默认 auto：
+  <8k 单元 IC(0)、≥8k AMG）、自适应时间步（`adaptive_dt` + `target_cfl`，
+  严格变步长 BDF2 系数）；线程数 `num_threads` / 环境变量 `OPENFLOW_THREADS`。
 - **工程红线**：四 crate 职责边界（cfd-core 零 I/O）、全程 f64、thiserror 结构化错误、
   生产代码零 unwrap/expect/panic、热循环零堆分配；每阶段 fmt/clippy/test 全绿 + 量化验收。
 
@@ -100,6 +107,7 @@ cargo run --release -p cfd-cli -- solve validation/phase4/karman_re100.toml \
     --output-dir /tmp/karman-out   # 瞬态 PIMPLE：snapshots/ + result.pvd + force_history.json
 .venv/bin/python scripts/validate_phase5.py   # Phase 5 MRF 验收（Couette 双区扭矩 + 4/6 叶片叶轮 + MCP E2E，约 80 s 不含构建）
 .venv/bin/python scripts/validate_phase6.py   # Phase 6 验收（二进制 .msh 一致性 + compare_cases + 双入口 E2E）
+.venv/bin/python scripts/validate_phase7.py   # Phase 7 验收（性能矩阵 + 变步 Couette + 自适应 dt，约数分钟）
 ```
 
 MCP 服务端配置（环境变量）：`OPENFLOW_CASES_DIR`（算例根目录，默认
@@ -138,6 +146,7 @@ python3 -m venv .venv
 | 4 | 瞬态 PIMPLE 与卡门涡街（BDF1/BDF2、时间一致 Rhie-Chow、`.pvd`、GIF） | Couette 时间收敛阶 ≈1/≈2；圆柱 Re=100 `St∈[0.162,0.175]` 等 | v0.6.0 |
 | 5 | 旋转机械 MRF 与 2D 离心叶轮（多区域 CellZone、绝对速度 MRF、叶片扫掠通量、wall_torque） | Taylor-Couette 扭矩误差 <2.5%；叶轮 `0<η<1`；MCP E2E | v0.7.0 |
 | 6 | 开源展示与基础补全（README 成果图、`compare_cases`、二进制 `.msh`、多入口独立剖面） | 二进制/ASCII 解析一致；compare_cases E2E；双入口流量比实测 | v0.7.1 |
+| 7 | 求解器性能与时间积分升级（rayon 并行、平滑聚合 AMG、自适应 dt + 变步长 BDF2） | 三规模性能矩阵大网格综合提速 ≥2.5×；变步 Couette 二阶；Karman 零回归 | v0.8.0 |
 
 ## 当前状态
 
@@ -451,7 +460,65 @@ server version 0.7.0。
 
 工程门禁：fmt/clippy `-D warnings`/test 全绿（90 个测试，基线 83 + 新增 7）。
 
-## 已知限制（v0.7.1）
+**Phase 7 已验收（`v0.8.0`，2026-12-16）**：求解器性能与时间积分升级：
+
+- **rayon 多核并行**（`cfd-core/src/parallel.rs`）：每求解建一个专用线程池
+  （热循环不建池、不分配）；并行化 CSR SpMV、LSQ 梯度（三场融合 + 模板扁平化）、
+  Venkatakrishnan 限制器、Rhie-Chow 通量/通量修正、残差与内积归约
+  （固定分块、与线程数无关的确定性求和）、BiCGSTAB/PCG 向量运算；
+  粗分块（4096–8192 行/任务）避免 fork/join 开销。线程数
+  `num_threads`（CaseDefinition/MCP）或环境变量 `OPENFLOW_THREADS`，
+  默认 `min(可用核, 2)`（实测访存型算子 2 线程优于 4 线程，见下表）；
+  <4096 单元自动串行。逐元素算子与串行逐位一致，归约仅浮点重结合差异
+  （单元测试断言）。IC(0) 前代/回代与矩阵面散射组装仍串行（占比见下）。
+- **平滑聚合 AMG**（`cfd-core/src/linalg.rs`）：强连接贪心聚合（上限 9 行）+
+  平滑延拓 `P=(I-ωD⁻¹A)P_tent`（ω=4/(3ρ(D⁻¹A))，幂迭代估 ρ）+ Galerkin
+  粗算子 `A_c=PᵀAP`（小元对称过滤控制三角网格粗算子稠密化）、多层 V-cycle
+  （1 前/1 后加权 Jacobi 平滑 ω=0.8、最粗层 ≤200 行稠密 Cholesky 直接解），
+  预条件器对称正定（单元测试断言对称性/正定性）。层级每 500 次压力求解
+  重建一次并复用（矩阵仅经 Rhie-Chow `d_cell` 缓慢漂移，陈旧层级只影响
+  PCG 迭代数）；构建成本与内存随结果报告（`amg_builds/amg_build_seconds/
+  amg_levels/amg_memory_bytes`）。`pressure_preconditioner` 默认 `auto`：
+  <8k 单元 IC(0)、≥8k AMG（实测拐点），`ic0/amg/jacobi` 可强制切换。
+- **自适应时间步**：`adaptive_dt/target_cfl/min_dt/max_dt/max_growth_factor`
+  （CaseDefinition/CLI/MCP 全通路）；严格变步长 BDF2 系数
+  `r=dt_n/dt_{n-1}`，`α0=(1+2r)/(1+r)`，`α1=-(1+r)`，`α2=r²/(1+r)`
+  （绝不套等步长 (3,-4,1)/2）；Choi Rhie-Chow 时间项以同一组
+  `(b1,b2)` 权重作用于旧通量增量（与 BDF2 时间离散一致的推广）；
+  CFL 控制器 `dt←dt·clamp(target/cfl, 1/g, g)` 并钳制 `[min_dt,max_dt]`，
+  末步截断精确到达 `end_time`；摘要输出 dt/CFL 时程。固定 dt 路径不变。
+
+量化验收（`scripts/validate_phase7.py`，明细见
+[`validation/phase7.json`](validation/phase7.json)，图
+`figures/phase7_speedup.png`；本机 4 vCPU，release，稳态固定外迭代、
+3 次重复取中位数；基线 = 当前代码 IC(0)+单线程，复现 v0.7.1 算法）：
+
+| 算例（单元） | IC0 1t | IC0 2t | AMG 1t | AMG 2t | AMG 4t | auto（默认） |
+|---|---|---|---|---|---|---|
+| 方腔 128×128（16,384，200 外迭代） | 6.67 s | 5.48 s | 3.08 s | 2.52 s | 3.71 s | **2.52 s（2.65×）** |
+| 圆柱（24,768 Tri3，100 外迭代） | 9.92 s | 8.73 s | 4.69 s | 4.11 s | 5.02 s | **3.95 s（2.51×）** |
+| 圆柱加密（81,648 Tri3，50 外迭代） | 18.99 s | 15.73 s | 9.48 s | 7.58 s | 8.96 s | **7.56 s（2.51×）** |
+
+- 大网格综合提速 **2.51×**（门禁 ≥2.5×，刚达标，如实标注裕量小）；
+  压力内迭代 81k 圆柱 3728→306（12.2×），AMG 层级 6 层/29.9 MB/
+  构建 0.53 s（50 外迭代内仅构建 1 次）；峰值 RSS 123→202 MB。
+  方腔 128×128 收敛到 1e-6（1695 外迭代）：IC0 1t 94.8 s → auto 21.6 s（4.40×）。
+- 瓶颈分析：算子访存型，4 线程在所有规模均不如 2 线程（共享 vCPU/内存带宽）；
+  串行面散射组装与动量 BiCGSTAB（Jacobi 预条件）成为 AMG 后主要占比。
+- 变步长 BDF2 启动 Couette（ny=320，交替比值序列 ×1.3/×0.85/×1.25/×0.9/
+  ×1.15/×0.8，base dt 0.04→0.005）：L2 误差 2.41e-4→5.45e-6，
+  拟合阶 **2.068**。
+- 自适应 dt 圆柱 Re=100（target_cfl=8，t∈[0,10]）：160 步
+  （固定 dt=0.05 需 200 步），dt∈[0.0347,0.0695]，
+  步 20 后 CFL 均值 7.97、范围 [6.20,8.00]，精确到达 t=10，出口回流 0。
+- Phase 4 卡门全量回归（t*=150，3000 步，默认 auto，AMG+多线程）：
+  St=0.1648、平均 Cd=1.3552、Cl 幅值 0.3304（Phase 4：0.1648/1.3551/0.3301），
+  出口回流 0，耗时 1076 s（Phase 4 约 1650 s，含并行运行其它任务的争用）。
+
+工程门禁：fmt/clippy `-D warnings`/test 全绿（100 个测试，基线 90 + 新增 10）；
+Phase 6 E2E 回归全过（Cd/η/双入口比值与 v0.7.1 一致，stdout 302 行纯 JSON-RPC）。
+
+## 已知限制（v0.8.0）
 
 - 2D、层流、不可压、单相；无湍流模型、无空化、无 3D/轴向效应
   （叶轮眼圈入流以 2D 径向入流等效，无轮盖摩擦）。
@@ -463,3 +530,9 @@ server version 0.7.0。
 - Gmsh 输入为 `.msh` 4.1 ASCII/二进制（Tri3/Quad4/Line2，小端）；
   其它单元类型/大端二进制结构化报错。
 - 结构化方腔求解器仅作内部回归基准，工程特性只在非结构化路径。
+- 并行加速受内存带宽限制：SpMV/梯度等算子为访存型，本机（4 vCPU 共享）
+  2 线程最优、4 线程反而不如 2 线程；默认线程上限 2，可用 `num_threads`
+  按机器实测调整。矩阵组装（面散射）与 IC(0) 三角求解仍串行。
+- AMG 层级内存约为细网格算子的数倍（见 Phase 7 表），小网格默认仍用 IC(0)。
+- 自适应 dt 的 CFL 反馈为上一步实测值（显式控制器），增长/收缩均限幅
+  `max_growth_factor`；末步截断精确到达 `end_time`。

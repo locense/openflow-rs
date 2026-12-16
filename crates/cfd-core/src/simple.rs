@@ -18,13 +18,18 @@ use std::sync::Arc;
 
 use crate::case::{BoundaryKind, CaseDefinition, InletProfileKind};
 use crate::error::{CoreError, CoreResult};
-use crate::gradient::{compute_limiter, pressure_boundary_values, LsqGradient};
+use rayon::prelude::*;
+
+use crate::gradient::{compute_limiter2_par, pressure_boundary_values, LsqGradient};
 use crate::linalg::{
-    bicgstab, pcg, BicgstabWorkspace, CsrMatrix, Ic0Preconditioner, JacobiPreconditioner,
-    PcgWorkspace, PreconditionerKind,
+    bicgstab_par, pcg_par, AmgPreconditioner, BicgstabWorkspace, CsrMatrix, Ic0Preconditioner,
+    JacobiPreconditioner, PcgWorkspace, PreconditionerKind,
 };
 use crate::mesh::{BoundaryCondition, UnstructuredMesh};
 use crate::mrf::{coriolis_source, relative_flux, MrfConfig};
+use crate::parallel::{
+    abs_sum_par, reduction_partials, resolve_threads, with_thread_pool, ParallelContext,
+};
 use crate::solve_control::{SolveControl, SolveProgress};
 
 /// Spatially varying inlet velocity profile `u(x)`.
@@ -71,6 +76,10 @@ pub struct SteadyConfig {
     /// Optional MRF rotating zone (Phase 5, absolute-velocity
     /// formulation). Resolve with [`SteadyConfig::attach_mrf`].
     pub mrf: Option<MrfConfig>,
+    /// Rayon worker threads (Phase 7). `0` = auto
+    /// (`min(available cores, 2)`); `1` forces serial. Meshes below
+    /// the parallel threshold stay serial regardless.
+    pub num_threads: usize,
 }
 
 impl Default for SteadyConfig {
@@ -92,6 +101,7 @@ impl Default for SteadyConfig {
             inlet_profiles: Vec::new(),
             initial_velocity: [0.0, 0.0],
             mrf: None,
+            num_threads: 0,
         }
     }
 }
@@ -111,6 +121,7 @@ impl SteadyConfig {
             max_iterations: case.max_iterations as usize,
             residual_tolerance: case.residual_tolerance,
             reference_velocity,
+            num_threads: case.num_threads.unwrap_or(0),
             ..Self::default()
         }
     }
@@ -236,6 +247,18 @@ pub struct SteadyResult {
     /// Non-orthogonal corrector loops actually used per outer iteration
     /// (auto-escalated to at least 2 on strongly non-orthogonal meshes).
     pub non_orthogonal_correctors_used: usize,
+    /// Worker threads actually used (1 = serial path taken).
+    pub threads_used: usize,
+    /// Pressure preconditioner actually used (`Auto` resolved).
+    pub preconditioner_used: PreconditionerKind,
+    /// AMG hierarchy levels (0 when AMG was not used).
+    pub amg_levels: usize,
+    /// AMG hierarchy heap footprint [bytes] (0 when not used).
+    pub amg_memory_bytes: usize,
+    /// AMG hierarchy builds during the solve (reuse amortises these).
+    pub amg_builds: usize,
+    /// Total AMG hierarchy build wall time [s].
+    pub amg_build_seconds: f64,
 }
 
 impl SteadyResult {
@@ -275,10 +298,21 @@ pub(crate) struct Workspace {
     pub(crate) ic0: Ic0Preconditioner,
     pub(crate) jacobi_mom: JacobiPreconditioner,
     pub(crate) jacobi_p: JacobiPreconditioner,
+    /// Parallel context for this solve (Phase 7).
+    pub(crate) par: ParallelContext,
+    /// AMG hierarchy, built lazily and reused across outer iterations
+    /// (rebuilt periodically; see `solve_pressure_correction`).
+    pub(crate) amg: Option<AmgPreconditioner>,
+    /// Outer iterations since the AMG hierarchy was built.
+    pub(crate) amg_age: usize,
+    pub(crate) amg_builds: usize,
+    pub(crate) amg_build_seconds: f64,
+    /// Reduction partials buffer (deterministic parallel sums).
+    pub(crate) partials: Vec<f64>,
 }
 
 impl Workspace {
-    pub(crate) fn new(mesh: &UnstructuredMesh) -> CoreResult<Self> {
+    pub(crate) fn new(mesh: &UnstructuredMesh, par: ParallelContext) -> CoreResult<Self> {
         let n = mesh.n_cells();
         let mut rows: Vec<Vec<usize>> = Vec::with_capacity(n);
         for p in 0..n {
@@ -331,6 +365,12 @@ impl Workspace {
             pcg_ws: PcgWorkspace::new(n),
             jacobi_mom: JacobiPreconditioner::new(n),
             jacobi_p: JacobiPreconditioner::new(n),
+            par,
+            amg: None,
+            amg_age: 0,
+            amg_builds: 0,
+            amg_build_seconds: 0.0,
+            partials: vec![0.0; reduction_partials(n.max(mesh.n_faces()))],
         })
     }
 }
@@ -559,14 +599,34 @@ pub(crate) fn assemble_momentum(
     }
 }
 
-pub(crate) fn cell_imbalance(mesh: &UnstructuredMesh, face_flux: &[f64], out: &mut [f64]) {
-    for v in out.iter_mut() {
-        *v = 0.0;
-    }
-    for (fi, face) in mesh.faces().iter().enumerate() {
-        out[face.owner] += face_flux[fi];
-        if let Some(nb) = face.neighbour {
-            out[nb] -= face_flux[fi];
+pub(crate) fn cell_imbalance(
+    mesh: &UnstructuredMesh,
+    face_flux: &[f64],
+    out: &mut [f64],
+    par: &ParallelContext,
+) {
+    // Cell-based gather (each cell sums its own faces in mesh order):
+    // parallel-safe and deterministic, unlike the face-scatter form.
+    let eval = |cell: usize| -> f64 {
+        let mut sum = 0.0;
+        for &fi in mesh.cell_faces(cell) {
+            let face = &mesh.faces()[fi];
+            if face.owner == cell {
+                sum += face_flux[fi];
+            } else {
+                sum -= face_flux[fi];
+            }
+        }
+        sum
+    };
+    if par.enabled_for(out.len()) {
+        out.par_iter_mut()
+            .enumerate()
+            .with_min_len(4096)
+            .for_each(|(cell, value)| *value = eval(cell));
+    } else {
+        for (cell, value) in out.iter_mut().enumerate() {
+            *value = eval(cell);
         }
     }
 }
@@ -613,7 +673,9 @@ pub(crate) fn rhie_chow_flux(
     choi: Option<&ChoiCorrection<'_>>,
 ) {
     let rho = config.density;
-    for (fi, face) in mesh.faces().iter().enumerate() {
+    // Face-parallel (Phase 7): each face flux is independent.
+    let eval = |fi: usize, face: &crate::mesh::Face| -> f64 {
+        let mut flux: f64;
         let owner = face.owner;
         match face.neighbour {
             Some(nb) => {
@@ -633,9 +695,9 @@ pub(crate) fn rhie_chow_flux(
                     - (grad_p_f[0] * face.d[0] + grad_p_f[1] * face.d[1]))
                     / n_dot_d;
                 let u_rc = [u_f[0] - d_f * lambda * n[0], u_f[1] - d_f * lambda * n[1]];
-                face_flux[fi] = rho * (u_rc[0] * face.sf[0] + u_rc[1] * face.sf[1]);
+                flux = rho * (u_rc[0] * face.sf[0] + u_rc[1] * face.sf[1]);
                 if let Some(choi) = choi {
-                    face_flux[fi] += (rho * d_f / choi.dt)
+                    flux += (rho * d_f / choi.dt)
                         * (choi.b1 * choi.delta_old[fi] - choi.b2 * choi.delta_old2[fi]);
                 }
             }
@@ -649,10 +711,10 @@ pub(crate) fn rhie_chow_flux(
                         // swept flux F_abs,w = rho (omega x r_w) . S_w
                         // (zero only when the wall is circular).
                         let ub = boundary_velocity(mesh, config, fi).unwrap_or([0.0, 0.0]);
-                        face_flux[fi] = rho * (ub[0] * face.sf[0] + ub[1] * face.sf[1]);
+                        flux = rho * (ub[0] * face.sf[0] + ub[1] * face.sf[1]);
                     }
                     BoundaryCondition::Symmetry => {
-                        face_flux[fi] = 0.0;
+                        flux = 0.0;
                     }
                     BoundaryCondition::PressureOutlet { pressure } => {
                         let n = [face.sf[0] / face.area, face.sf[1] / face.area];
@@ -664,14 +726,27 @@ pub(crate) fn rhie_chow_flux(
                             u[owner] - ws.d_cell[owner] * lambda * n[0],
                             v[owner] - ws.d_cell[owner] * lambda * n[1],
                         ];
-                        face_flux[fi] = rho * (u_rc[0] * face.sf[0] + u_rc[1] * face.sf[1]);
+                        flux = rho * (u_rc[0] * face.sf[0] + u_rc[1] * face.sf[1]);
                         if let Some(choi) = choi {
-                            face_flux[fi] += (rho * ws.d_cell[owner] / choi.dt)
+                            flux += (rho * ws.d_cell[owner] / choi.dt)
                                 * (choi.b1 * choi.delta_old[fi] - choi.b2 * choi.delta_old2[fi]);
                         }
                     }
                 }
             }
+        }
+        flux
+    };
+    if ws.par.enabled_for(face_flux.len()) {
+        face_flux
+            .par_iter_mut()
+            .zip(mesh.faces().par_iter())
+            .enumerate()
+            .with_min_len(4096)
+            .for_each(|(fi, (out, face))| *out = eval(fi, face));
+    } else {
+        for (fi, face) in mesh.faces().iter().enumerate() {
+            face_flux[fi] = eval(fi, face);
         }
     }
 }
@@ -688,7 +763,7 @@ pub(crate) fn assemble_pressure_correction(
 ) {
     let rho = config.density;
     ws.p_matrix.zero_values();
-    cell_imbalance(mesh, face_flux, &mut ws.imbalance);
+    cell_imbalance(mesh, face_flux, &mut ws.imbalance, &ws.par);
     for i in 0..mesh.n_cells() {
         ws.rhs_p[i] = -ws.imbalance[i];
     }
@@ -749,7 +824,9 @@ pub(crate) fn correct_flux(
     face_flux: &mut [f64],
 ) {
     let rho = config.density;
-    for (fi, face) in mesh.faces().iter().enumerate() {
+    // Face-parallel (Phase 7): correction delta per face.
+    let eval = |face: &crate::mesh::Face| -> f64 {
+        let mut delta = 0.0;
         let owner = face.owner;
         match face.neighbour {
             Some(nb) => {
@@ -759,7 +836,7 @@ pub(crate) fn correct_flux(
                     g * ws.grad_pcorr[owner][0] + (1.0 - g) * ws.grad_pcorr[nb][0],
                     g * ws.grad_pcorr[owner][1] + (1.0 - g) * ws.grad_pcorr[nb][1],
                 ];
-                face_flux[fi] -= rho
+                delta -= rho
                     * d_f
                     * (face.alpha * (ws.p_corr[nb] - ws.p_corr[owner])
                         + face.k[0] * grad_f[0]
@@ -768,7 +845,7 @@ pub(crate) fn correct_flux(
             None => {
                 let patch = face.patch.unwrap_or(0);
                 if let BoundaryCondition::PressureOutlet { .. } = mesh.patches()[patch].bc {
-                    face_flux[fi] -= rho
+                    delta -= rho
                         * ws.d_cell[owner]
                         * (face.alpha * (0.0 - ws.p_corr[owner])
                             + face.k[0] * ws.grad_pcorr[owner][0]
@@ -776,7 +853,128 @@ pub(crate) fn correct_flux(
                 }
             }
         }
+        delta
+    };
+    if ws.par.enabled_for(face_flux.len()) {
+        face_flux
+            .par_iter_mut()
+            .zip(mesh.faces().par_iter())
+            .with_min_len(4096)
+            .for_each(|(out, face)| *out += eval(face));
+    } else {
+        for (fi, face) in mesh.faces().iter().enumerate() {
+            face_flux[fi] += eval(face);
+        }
     }
+}
+
+/// AMG hierarchy rebuild interval [pressure solves]. A stale
+/// hierarchy only affects PCG iteration count (the fine operator is
+/// always current), so a long interval amortises build cost safely.
+pub(crate) const AMG_REBUILD_INTERVAL: usize = 500;
+
+/// Solve the assembled pressure-correction system in `ws` with the
+/// configured preconditioner (`Auto` resolved by size). Returns the
+/// PCG inner iteration count.
+///
+/// AMG policy (Phase 7): the hierarchy is built from the current
+/// pressure matrix on first use and **reused** across outer
+/// iterations, rebuilt every 500 pressure solves. The matrix drifts
+/// only through the Rhie-Chow `d_cell` coefficients, so a stale
+/// hierarchy remains an effective SPD preconditioner; rebuilding
+/// every solve would erase the AMG advantage. IC(0) is refactorised
+/// every solve as before (its factorisation is comparatively cheap
+/// and serial).
+pub(crate) fn solve_pressure_correction(
+    ws: &mut Workspace,
+    config: &SteadyConfig,
+    max_inner: usize,
+) -> CoreResult<usize> {
+    let kind = config.preconditioner.resolve(ws.p_matrix.size());
+    let par = ws.par;
+    let report = match kind {
+        PreconditionerKind::Ic0 | PreconditionerKind::Auto => {
+            ws.ic0.factorize(&ws.p_matrix)?;
+            let Workspace {
+                p_matrix,
+                rhs_p,
+                p_corr,
+                pcg_ws,
+                ic0,
+                ..
+            } = ws;
+            // IC(0) forward/back substitution is inherently serial;
+            // SpMV and reductions around it are parallel.
+            pcg_par(
+                p_matrix,
+                rhs_p,
+                p_corr,
+                config.pressure_inner_tolerance,
+                max_inner,
+                pcg_ws,
+                &par,
+                |r, z| ic0.solve(r, z),
+            )?
+        }
+        PreconditionerKind::Jacobi => {
+            ws.jacobi_p.factorize(&ws.p_matrix)?;
+            let Workspace {
+                p_matrix,
+                rhs_p,
+                p_corr,
+                pcg_ws,
+                jacobi_p,
+                ..
+            } = ws;
+            pcg_par(
+                p_matrix,
+                rhs_p,
+                p_corr,
+                config.pressure_inner_tolerance,
+                max_inner,
+                pcg_ws,
+                &par,
+                |r, z| jacobi_p.solve_par(r, z, &par),
+            )?
+        }
+        PreconditionerKind::Amg => {
+            if ws.amg.is_none() || ws.amg_age >= AMG_REBUILD_INTERVAL {
+                let started = std::time::Instant::now();
+                ws.amg = Some(AmgPreconditioner::new(&ws.p_matrix)?);
+                ws.amg_build_seconds += started.elapsed().as_secs_f64();
+                ws.amg_builds += 1;
+                ws.amg_age = 0;
+            }
+            ws.amg_age += 1;
+            let Workspace {
+                p_matrix,
+                rhs_p,
+                p_corr,
+                pcg_ws,
+                amg,
+                ..
+            } = ws;
+            let amg = match amg {
+                Some(amg) => amg,
+                None => {
+                    return Err(CoreError::Numerical(
+                        "AMG hierarchy missing after build".to_owned(),
+                    ))
+                }
+            };
+            pcg_par(
+                p_matrix,
+                rhs_p,
+                p_corr,
+                config.pressure_inner_tolerance,
+                max_inner,
+                pcg_ws,
+                &par,
+                |r, z| amg.solve(r, z, &par),
+            )?
+        }
+    };
+    Ok(report.iterations)
 }
 
 /// Solve a steady case with SIMPLE. See module documentation.
@@ -789,8 +987,24 @@ pub fn solve_steady(
     if let Some(mrf) = &config.mrf {
         mrf.validate(mesh)?;
     }
+    let threads = resolve_threads(if config.num_threads == 0 {
+        None
+    } else {
+        Some(config.num_threads)
+    });
+    with_thread_pool(threads, mesh.n_cells(), |par| {
+        solve_steady_inner(mesh, config, control, par)
+    })
+}
+
+fn solve_steady_inner(
+    mesh: &UnstructuredMesh,
+    config: &SteadyConfig,
+    control: &SolveControl,
+    par: ParallelContext,
+) -> CoreResult<SteadyResult> {
     let n = mesh.n_cells();
-    let mut ws = Workspace::new(mesh)?;
+    let mut ws = Workspace::new(mesh, par)?;
     let mut u = vec![config.initial_velocity[0]; n];
     let mut v = vec![config.initial_velocity[1]; n];
     let mut p = vec![0.0; n];
@@ -854,42 +1068,38 @@ pub fn solve_steady(
             }
         }
         pressure_boundary_values(mesh, &p, &mut ws.bnd_p);
-        ws.lsq.compute(&u, &ws.bnd_u, &mut ws.grad_u);
-        ws.lsq.compute(&v, &ws.bnd_v, &mut ws.grad_v);
-        ws.lsq.compute(&p, &ws.bnd_p, &mut ws.grad_p);
-        compute_limiter(
-            mesh,
-            &u,
-            &ws.bnd_u,
-            &ws.grad_u,
-            config.limiter_k,
-            &mut ws.limiter_u,
+        ws.lsq.compute3_par(
+            [&u, &v, &p],
+            [&ws.bnd_u, &ws.bnd_v, &ws.bnd_p],
+            [&mut ws.grad_u, &mut ws.grad_v, &mut ws.grad_p],
+            &par,
         );
-        compute_limiter(
+        compute_limiter2_par(
             mesh,
-            &v,
-            &ws.bnd_v,
-            &ws.grad_v,
+            [&u, &v],
+            [&ws.bnd_u, &ws.bnd_v],
+            [&ws.grad_u, &ws.grad_v],
             config.limiter_k,
-            &mut ws.limiter_v,
+            [&mut ws.limiter_u, &mut ws.limiter_v],
+            &par,
         );
 
         assemble_momentum(mesh, config, &mut ws, &p, &face_flux, &u, &v);
 
         // --- Residuals (mesh-refinement-independent normalisation) ---
-        cell_imbalance(mesh, &face_flux, &mut ws.imbalance);
-        let sum_abs_flux: f64 = face_flux.iter().map(|f| f.abs()).sum();
+        cell_imbalance(mesh, &face_flux, &mut ws.imbalance, &ws.par);
+        let sum_abs_flux: f64 = abs_sum_par(&face_flux, &par, &mut ws.partials);
         let flux_scale = sum_abs_flux
             .max(config.density * config.reference_velocity * mesh.total_area().sqrt() * 1.0e-12);
-        let continuity: f64 = ws.imbalance.iter().map(|x| x.abs()).sum::<f64>() / flux_scale;
-        ws.mom_matrix.matvec(&u, &mut ws.tmp);
+        let continuity: f64 = abs_sum_par(&ws.imbalance, &par, &mut ws.partials) / flux_scale;
+        ws.mom_matrix.matvec_par(&u, &mut ws.tmp, &par);
         let mut res_u = 0.0;
         let mut mom_scale = 0.0;
         for i in 0..n {
             res_u += (ws.tmp[i] - ws.rhs_u[i]).abs();
             mom_scale += ws.mom_matrix.diag(i).abs() * config.reference_velocity;
         }
-        ws.mom_matrix.matvec(&v, &mut ws.tmp);
+        ws.mom_matrix.matvec_par(&v, &mut ws.tmp, &par);
         let mut res_v = 0.0;
         for i in 0..n {
             res_v += (ws.tmp[i] - ws.rhs_v[i]).abs();
@@ -935,7 +1145,7 @@ pub fn solve_steady(
         }
         ws.jacobi_mom.factorize(&ws.mom_matrix)?;
         let max_inner = (10 * n).max(1000);
-        let rep_u = bicgstab(
+        let rep_u = bicgstab_par(
             &ws.mom_matrix,
             &ws.rhs_u,
             &mut u,
@@ -943,8 +1153,9 @@ pub fn solve_steady(
             max_inner,
             &mut ws.bicg_ws,
             &ws.jacobi_mom,
+            &par,
         )?;
-        let rep_v = bicgstab(
+        let rep_v = bicgstab_par(
             &ws.mom_matrix,
             &ws.rhs_v,
             &mut v,
@@ -952,6 +1163,7 @@ pub fn solve_steady(
             max_inner,
             &mut ws.bicg_ws,
             &ws.jacobi_mom,
+            &par,
         )?;
         momentum_inner_total += rep_u.iterations + rep_v.iterations;
 
@@ -965,35 +1177,7 @@ pub fn solve_steady(
         }
         for _corrector in 0..effective_correctors {
             assemble_pressure_correction(mesh, config, &mut ws, &face_flux);
-            let rep = match config.preconditioner {
-                PreconditionerKind::Ic0 => {
-                    ws.ic0.factorize(&ws.p_matrix)?;
-                    let ic0 = &ws.ic0;
-                    pcg(
-                        &ws.p_matrix,
-                        &ws.rhs_p,
-                        &mut ws.p_corr,
-                        config.pressure_inner_tolerance,
-                        max_inner,
-                        &mut ws.pcg_ws,
-                        |r, z| ic0.solve(r, z),
-                    )?
-                }
-                PreconditionerKind::Jacobi => {
-                    ws.jacobi_p.factorize(&ws.p_matrix)?;
-                    let jac = &ws.jacobi_p;
-                    pcg(
-                        &ws.p_matrix,
-                        &ws.rhs_p,
-                        &mut ws.p_corr,
-                        config.pressure_inner_tolerance,
-                        max_inner,
-                        &mut ws.pcg_ws,
-                        |r, z| jac.solve(r, z),
-                    )?
-                }
-            };
-            pressure_inner_total += rep.iterations;
+            pressure_inner_total += solve_pressure_correction(&mut ws, config, max_inner)?;
             // Gradient of p' for velocity/flux correction and the next
             // non-orthogonal corrector.
             for (fi, face) in mesh.faces().iter().enumerate() {
@@ -1005,7 +1189,7 @@ pub fn solve_steady(
                 }
             }
             ws.lsq
-                .compute(&ws.p_corr, &ws.bnd_pcorr, &mut ws.grad_pcorr);
+                .compute_par(&ws.p_corr, &ws.bnd_pcorr, &mut ws.grad_pcorr, &par);
         }
         correct_flux(mesh, config, &ws, &mut face_flux);
         for i in 0..n {
@@ -1040,6 +1224,12 @@ pub fn solve_steady(
         momentum_inner_iterations: momentum_inner_total,
         backflow,
         non_orthogonal_correctors_used: effective_correctors,
+        threads_used: par.threads(),
+        preconditioner_used: config.preconditioner.resolve(n),
+        amg_levels: ws.amg.as_ref().map(|amg| amg.n_levels()).unwrap_or(0),
+        amg_memory_bytes: ws.amg.as_ref().map(|amg| amg.memory_bytes()).unwrap_or(0),
+        amg_builds: ws.amg_builds,
+        amg_build_seconds: ws.amg_build_seconds,
     })
 }
 

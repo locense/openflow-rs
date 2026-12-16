@@ -124,6 +124,16 @@ pub struct TransientData {
     pub total_outer_iterations: usize,
     /// Largest outlet backflow face fraction at any step end.
     pub max_backflow_fraction: f64,
+    /// Whether adaptive time stepping was active (Phase 7).
+    pub adaptive_dt: bool,
+    /// Smallest step actually taken.
+    pub dt_min: f64,
+    /// Largest step actually taken.
+    pub dt_max: f64,
+    /// Per-step dt history.
+    pub dt_history: Vec<f64>,
+    /// Per-step realised max CFL history.
+    pub cfl_history: Vec<f64>,
 }
 
 impl TransientData {
@@ -142,6 +152,11 @@ impl TransientData {
             converged_steps: result.converged_steps,
             total_outer_iterations: result.total_outer_iterations,
             max_backflow_fraction: result.max_backflow_fraction,
+            adaptive_dt: result.adaptive_dt,
+            dt_min: result.dt_min,
+            dt_max: result.dt_max,
+            dt_history: result.step_history.iter().map(|s| s.dt).collect(),
+            cfl_history: result.step_history.iter().map(|s| s.cfl_max).collect(),
         }
     }
 }
@@ -187,6 +202,12 @@ impl CaseResultData {
             momentum_inner_iterations: result.momentum_inner_iterations,
             backflow: result.backflow,
             non_orthogonal_correctors_used: result.non_orthogonal_correctors_used,
+            threads_used: result.threads_used,
+            preconditioner_used: result.preconditioner_used,
+            amg_levels: result.amg_levels,
+            amg_memory_bytes: result.amg_memory_bytes,
+            amg_builds: result.amg_builds,
+            amg_build_seconds: result.amg_build_seconds,
         }
     }
 }
@@ -278,6 +299,14 @@ impl CaseRecord {
             summary["momentum_inner_iterations"] = json!(result.momentum_inner_iterations);
             summary["non_orthogonal_correctors_used"] =
                 json!(result.non_orthogonal_correctors_used);
+            summary["performance"] = json!({
+                "threads_used": result.threads_used,
+                "preconditioner_used": format!("{:?}", result.preconditioner_used).to_lowercase(),
+                "amg_levels": result.amg_levels,
+                "amg_memory_bytes": result.amg_memory_bytes,
+                "amg_builds": result.amg_builds,
+                "amg_build_seconds": result.amg_build_seconds,
+            });
             summary["backflow"] = json!({
                 "outlet_faces": result.backflow.outlet_faces,
                 "backflow_faces": result.backflow.backflow_faces,
@@ -355,6 +384,11 @@ impl CaseRecord {
                     "converged_steps": transient.converged_steps,
                     "total_outer_iterations": transient.total_outer_iterations,
                     "max_backflow_fraction": transient.max_backflow_fraction,
+                    "adaptive_dt": transient.adaptive_dt,
+                    "dt_min": transient.dt_min,
+                    "dt_max": transient.dt_max,
+                    "dt_history": transient.dt_history,
+                    "cfl_history": transient.cfl_history,
                     "force_patch": transient.force_patch,
                     "force_history_samples": history.len(),
                     "cd_mean": cd_mean,

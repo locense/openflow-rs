@@ -11,8 +11,11 @@
 //! `A = sum_s w_s d_s d_s^T`, `w_s = 1/|d_s|^2`. Evaluating a gradient is
 //! then a fixed-size loop with no allocation.
 
+use rayon::prelude::*;
+
 use crate::error::{CoreError, CoreResult};
 use crate::mesh::{BoundaryCondition, UnstructuredMesh};
+use crate::parallel::ParallelContext;
 
 /// Source of a stencil value: another cell, or a boundary face whose value
 /// is supplied by the caller (Dirichlet value or extrapolated owner value).
@@ -27,8 +30,13 @@ pub enum StencilSource {
 /// Precomputed extended-stencil LSQ gradient operator.
 #[derive(Debug, Clone)]
 pub struct LsqGradient {
-    /// Per cell: `(source, coeff)` list; `grad = sum coeff * (phi_s - phi_P)`.
-    stencils: Vec<Vec<(StencilSource, [f64; 2])>>,
+    /// Flattened stencil storage (Phase 7 cache optimisation):
+    /// cell `p` owns entries `offsets[p]..offsets[p + 1]`;
+    /// `sources[k] >= 0` is a cell index, `< 0` encodes boundary
+    /// face `-sources[k] - 1`. `grad = sum coeff * (phi_s - phi_P)`.
+    offsets: Vec<usize>,
+    sources: Vec<i64>,
+    coeffs: Vec<[f64; 2]>,
     /// Stencil size statistics for diagnostics.
     min_stencil: usize,
     max_stencil: usize,
@@ -106,8 +114,24 @@ impl LsqGradient {
             max_stencil = max_stencil.max(stencil.len());
             stencils.push(stencil);
         }
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut sources = Vec::new();
+        let mut coeffs = Vec::new();
+        offsets.push(0);
+        for stencil in &stencils {
+            for &(src, coeff) in stencil {
+                sources.push(match src {
+                    StencilSource::Cell(c) => c as i64,
+                    StencilSource::BoundaryFace(f) => -(f as i64) - 1,
+                });
+                coeffs.push(coeff);
+            }
+            offsets.push(sources.len());
+        }
         Ok(Self {
-            stencils,
+            offsets,
+            sources,
+            coeffs,
             min_stencil,
             max_stencil,
         })
@@ -123,18 +147,172 @@ impl LsqGradient {
     /// `boundary_values[face]` supplies the value at boundary face centres
     /// (only boundary entries are read). `out` is overwritten, no allocation.
     pub fn compute(&self, phi: &[f64], boundary_values: &[f64], out: &mut [[f64; 2]]) {
-        for (p, stencil) in self.stencils.iter().enumerate() {
+        self.compute_par(phi, boundary_values, out, &ParallelContext::serial());
+    }
+
+    /// [`LsqGradient::compute`], cell-parallel when `par` engages
+    /// (Phase 7). Each cell's stencil sum keeps the serial order, so
+    /// results are bitwise identical to the serial path.
+    pub fn compute_par(
+        &self,
+        phi: &[f64],
+        boundary_values: &[f64],
+        out: &mut [[f64; 2]],
+        par: &ParallelContext,
+    ) {
+        let eval = |p: usize| -> [f64; 2] {
             let mut g = [0.0, 0.0];
-            for &(src, coeff) in stencil {
-                let value = match src {
-                    StencilSource::Cell(c) => phi[c],
-                    StencilSource::BoundaryFace(f) => boundary_values[f],
+            for k in self.offsets[p]..self.offsets[p + 1] {
+                let src = self.sources[k];
+                let value = if src >= 0 {
+                    phi[src as usize]
+                } else {
+                    boundary_values[(-src - 1) as usize]
                 };
                 let diff = value - phi[p];
-                g[0] += coeff[0] * diff;
-                g[1] += coeff[1] * diff;
+                g[0] += self.coeffs[k][0] * diff;
+                g[1] += self.coeffs[k][1] * diff;
             }
-            out[p] = g;
+            g
+        };
+        if par.enabled_for(out.len()) {
+            out.par_iter_mut()
+                .enumerate()
+                .with_min_len(4096)
+                .for_each(|(p, out_p)| *out_p = eval(p));
+        } else {
+            for (p, out_p) in out.iter_mut().enumerate() {
+                *out_p = eval(p);
+            }
+        }
+    }
+}
+
+impl LsqGradient {
+    /// Fused gradients of three fields sharing the stencil (Phase 7):
+    /// the flattened stencil is read once for `u`, `v` and `p`
+    /// instead of three times. Bitwise identical to three
+    /// [`LsqGradient::compute_par`] calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute3_par(
+        &self,
+        phi: [&[f64]; 3],
+        boundary_values: [&[f64]; 3],
+        out: [&mut [[f64; 2]]; 3],
+        par: &ParallelContext,
+    ) {
+        let eval = |p: usize| -> [[f64; 2]; 3] {
+            let mut g = [[0.0, 0.0]; 3];
+            for k in self.offsets[p]..self.offsets[p + 1] {
+                let src = self.sources[k];
+                for field in 0..3 {
+                    let value = if src >= 0 {
+                        phi[field][src as usize]
+                    } else {
+                        boundary_values[field][(-src - 1) as usize]
+                    };
+                    let diff = value - phi[field][p];
+                    g[field][0] += self.coeffs[k][0] * diff;
+                    g[field][1] += self.coeffs[k][1] * diff;
+                }
+            }
+            g
+        };
+        let [out0, out1, out2] = out;
+        if par.enabled_for(out0.len()) {
+            out0.par_chunks_mut(4096)
+                .zip(out1.par_chunks_mut(4096))
+                .zip(out2.par_chunks_mut(4096))
+                .enumerate()
+                .for_each(|(chunk, ((rows0, rows1), rows2))| {
+                    let start = chunk * 4096;
+                    for offset in 0..rows0.len() {
+                        let g = eval(start + offset);
+                        rows0[offset] = g[0];
+                        rows1[offset] = g[1];
+                        rows2[offset] = g[2];
+                    }
+                });
+        } else {
+            for p in 0..out0.len() {
+                let g = eval(p);
+                out0[p] = g[0];
+                out1[p] = g[1];
+                out2[p] = g[2];
+            }
+        }
+    }
+}
+
+/// Fused Venkatakrishnan limiters for two fields (Phase 7): neighbour
+/// and face lists are traversed once for both velocity components.
+/// Bitwise identical to two [`compute_limiter_par`] calls.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_limiter2_par(
+    mesh: &UnstructuredMesh,
+    phi: [&[f64]; 2],
+    boundary_values: [&[f64]; 2],
+    grad: [&[[f64; 2]]; 2],
+    limiter_k: f64,
+    out: [&mut [f64]; 2],
+    par: &ParallelContext,
+) {
+    let centres = mesh.cell_centres();
+    let volumes = mesh.cell_volumes();
+    let eval = |p: usize| -> [f64; 2] {
+        let mut lo = [phi[0][p], phi[1][p]];
+        let mut hi = lo;
+        for &nb in mesh.cell_neighbours(p) {
+            for field in 0..2 {
+                lo[field] = lo[field].min(phi[field][nb]);
+                hi[field] = hi[field].max(phi[field][nb]);
+            }
+        }
+        for &fi in mesh.cell_faces(p) {
+            let face = &mesh.faces()[fi];
+            if face.neighbour.is_none() {
+                for field in 0..2 {
+                    lo[field] = lo[field].min(boundary_values[field][fi]);
+                    hi[field] = hi[field].max(boundary_values[field][fi]);
+                }
+            }
+        }
+        let h = volumes[p].sqrt();
+        let eps2 = (limiter_k * h).powi(3);
+        let mut factor = [1.0_f64; 2];
+        for &fi in mesh.cell_faces(p) {
+            let face = &mesh.faces()[fi];
+            for field in 0..2 {
+                let delta = grad[field][p][0] * (face.centre[0] - centres[p][0])
+                    + grad[field][p][1] * (face.centre[1] - centres[p][1]);
+                let bound = if delta > 0.0 {
+                    hi[field] - phi[field][p]
+                } else {
+                    lo[field] - phi[field][p]
+                };
+                factor[field] = factor[field].min(venkatakrishnan_factor(delta, bound, eps2));
+            }
+        }
+        factor
+    };
+    let [out0, out1] = out;
+    if par.enabled_for(out0.len()) {
+        out0.par_chunks_mut(4096)
+            .zip(out1.par_chunks_mut(4096))
+            .enumerate()
+            .for_each(|(chunk, (rows0, rows1))| {
+                let start = chunk * 4096;
+                for offset in 0..rows0.len() {
+                    let factor = eval(start + offset);
+                    rows0[offset] = factor[0];
+                    rows1[offset] = factor[1];
+                }
+            });
+    } else {
+        for p in 0..out0.len() {
+            let factor = eval(p);
+            out0[p] = factor[0];
+            out1[p] = factor[1];
         }
     }
 }
@@ -182,9 +360,32 @@ pub fn compute_limiter(
     limiter_k: f64,
     out: &mut [f64],
 ) {
+    compute_limiter_par(
+        mesh,
+        phi,
+        boundary_values,
+        grad,
+        limiter_k,
+        out,
+        &ParallelContext::serial(),
+    );
+}
+
+/// [`compute_limiter`], cell-parallel when `par` engages (Phase 7;
+/// bitwise identical to the serial path).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_limiter_par(
+    mesh: &UnstructuredMesh,
+    phi: &[f64],
+    boundary_values: &[f64],
+    grad: &[[f64; 2]],
+    limiter_k: f64,
+    out: &mut [f64],
+    par: &ParallelContext,
+) {
     let centres = mesh.cell_centres();
     let volumes = mesh.cell_volumes();
-    for p in 0..mesh.n_cells() {
+    let eval = |p: usize| -> f64 {
         let mut lo = phi[p];
         let mut hi = phi[p];
         for &nb in mesh.cell_neighbours(p) {
@@ -212,7 +413,17 @@ pub fn compute_limiter(
             };
             factor = factor.min(venkatakrishnan_factor(delta, bound, eps2));
         }
-        out[p] = factor;
+        factor
+    };
+    if par.enabled_for(out.len()) {
+        out.par_iter_mut()
+            .enumerate()
+            .with_min_len(4096)
+            .for_each(|(p, out_p)| *out_p = eval(p));
+    } else {
+        for (p, out_p) in out.iter_mut().enumerate() {
+            *out_p = eval(p);
+        }
     }
 }
 

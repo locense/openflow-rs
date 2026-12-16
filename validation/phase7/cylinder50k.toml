@@ -1,0 +1,55 @@
+# Karman vortex street, full-domain cylinder Re_D = 100 (Phase 4).
+# D = U = rho = 1, mu = 0.01. Domain x in [-15, 35], y in [-15, 15]
+# (blockage D/30), symmetry far-field top/bottom.
+# Mesh: scripts/generate_phase4_mesh.py (surface 0.02 / near 0.05 /
+# wake 0.1), identical geometry to MCP generate_mesh cylinder
+# full_domain=true. The validation runner additionally seeds shedding
+# with a localised transverse initial perturbation
+# v = 0.2*exp(-((x-1.5)^2+y^2)/0.5) (see phase4_validation.rs);
+# statistics window t in [120, 150].
+name = "karman-re100"
+solver = "transient"
+mesh_path = "cylinder_full.msh"
+density = 1.0
+dynamic_viscosity = 0.01
+inlet_velocity = [1.0, 0.0]
+initial_velocity = [1.0, 0.0]
+time_scheme = "bdf2"
+time_step = 0.05
+end_time = 150.0
+snapshot_interval = 1.0
+force_patch = "cylinder"
+# PIMPLE outer iterations per step. Outer convergence dominates the
+# shedding-frequency accuracy (residual 1e-5 -> St 0.148, 1e-6 ->
+# St 0.164, 1e-7 -> St 0.166 in restart sensitivity runs), so this
+# case tightens the residual to 1e-6 and uses alpha 0.8/0.4 for
+# faster outer convergence (shared defaults are 0.7/0.3; 0.85/0.5
+# stalls in the impulsive startup).
+max_iterations = 40
+residual_tolerance = 1e-6
+momentum_under_relaxation = 0.8
+pressure_under_relaxation = 0.4
+reference_length = 1.0
+reference_velocity = 1.0
+
+[[boundaries]]
+name = "inlet"
+kind = "inlet"
+velocity = [1.0, 0.0]
+
+[[boundaries]]
+name = "outlet"
+kind = "pressure_outlet"
+pressure = 0.0
+
+[[boundaries]]
+name = "symmetry_bottom"
+kind = "symmetry"
+
+[[boundaries]]
+name = "symmetry_top"
+kind = "symmetry"
+
+[[boundaries]]
+name = "cylinder"
+kind = "wall"

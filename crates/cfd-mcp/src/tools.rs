@@ -220,8 +220,10 @@ pub struct CaseParams {
     pub inlet_velocity: Option<[f64; 2]>,
     /// Inner pressure PCG relative tolerance (default 0.05).
     pub pressure_inner_tolerance: Option<f64>,
-    /// ic0 (default) / jacobi.
+    /// auto (default; ic0 small meshes, amg >= 8k cells) / ic0 / amg / jacobi.
     pub pressure_preconditioner: Option<String>,
+    /// Solver worker threads (default auto, capped at 4; 1 = serial).
+    pub num_threads: Option<usize>,
     /// Momentum under-relaxation (default 0.7).
     pub momentum_under_relaxation: Option<f64>,
     /// Pressure under-relaxation (default 0.3).
@@ -239,6 +241,16 @@ pub struct CaseParams {
     pub time_step: Option<f64>,
     /// End time [s] (transient only).
     pub end_time: Option<f64>,
+    /// Adaptive time stepping towards target_cfl (transient, Phase 7).
+    pub adaptive_dt: Option<bool>,
+    /// Target maximum cell CFL for adaptive stepping (default 1.0).
+    pub target_cfl: Option<f64>,
+    /// Minimum adaptive time step [s].
+    pub min_dt: Option<f64>,
+    /// Maximum adaptive time step [s].
+    pub max_dt: Option<f64>,
+    /// Maximum per-step dt growth factor (default 1.2).
+    pub max_growth_factor: Option<f64>,
     /// Snapshot interval [s] (transient; enables PVD + animation).
     pub snapshot_interval: Option<f64>,
     /// Wall patch for the per-step force history (default first wall).
@@ -287,11 +299,13 @@ impl CaseParams {
         }
         if let Some(preconditioner) = self.pressure_preconditioner.as_deref() {
             case.pressure_preconditioner = match preconditioner {
+                "auto" => cfd_core::PreconditionerKind::Auto,
                 "ic0" => cfd_core::PreconditionerKind::Ic0,
+                "amg" => cfd_core::PreconditionerKind::Amg,
                 "jacobi" => cfd_core::PreconditionerKind::Jacobi,
                 other => {
                     return Err(McpError::InvalidConfig(format!(
-                        "pressure_preconditioner must be ic0|jacobi, got `{other}`"
+                        "pressure_preconditioner must be auto|ic0|amg|jacobi, got `{other}`"
                     )));
                 }
             };
@@ -321,6 +335,20 @@ impl CaseParams {
                     )));
                 }
             };
+        }
+        if self.num_threads.is_some() {
+            case.num_threads = self.num_threads;
+        }
+        if let Some(value) = self.adaptive_dt {
+            case.adaptive_dt = value;
+        }
+        if let Some(value) = self.target_cfl {
+            case.target_cfl = value;
+        }
+        case.min_dt = self.min_dt;
+        case.max_dt = self.max_dt;
+        if let Some(value) = self.max_growth_factor {
+            case.max_growth_factor = value;
         }
         case.time_step = self.time_step;
         case.end_time = self.end_time;

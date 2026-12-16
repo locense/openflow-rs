@@ -82,6 +82,15 @@ where
     }
 }
 
+/// `OPENFLOW_THREADS` environment override (Phase 7), applied when
+/// the case does not set `num_threads` explicitly.
+fn env_threads() -> Option<usize> {
+    std::env::var("OPENFLOW_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+}
+
 /// Solve one case from its definition + mesh file (blocking).
 ///
 /// Steady SIMPLE, transient PIMPLE (Phase 4) and MRF rotating-zone
@@ -99,6 +108,11 @@ pub fn solve_case_blocking(
     let import = cfd_io::read_gmsh_msh(mesh_path, definition)?;
     if definition.solver == SolverKind::Transient {
         let mut config = TransientConfig::from_case(definition)?;
+        if definition.num_threads.is_none() {
+            if let Some(threads) = env_threads() {
+                config.num_threads = threads;
+            }
+        }
         config.attach_inlet_profiles(&import.mesh, definition);
         config.attach_mrf(&import.mesh, definition)?;
         let snapshots = Arc::new(Mutex::new(Vec::<SnapshotData>::new()));
@@ -169,6 +183,11 @@ pub fn solve_case_blocking(
             .unwrap_or(definition.inlet_velocity),
         ..SteadyConfig::from_case(definition, definition.effective_reference_velocity())
     };
+    if definition.num_threads.is_none() {
+        if let Some(threads) = env_threads() {
+            config.num_threads = threads;
+        }
+    }
     config.attach_inlet_profiles(&import.mesh, definition);
     config.attach_mrf(&import.mesh, definition)?;
     let started = Instant::now();

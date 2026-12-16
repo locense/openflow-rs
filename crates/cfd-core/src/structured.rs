@@ -9,10 +9,11 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::linalg::{
-    bicgstab, pcg, BicgstabWorkspace, CsrMatrix, Ic0Preconditioner, JacobiPreconditioner,
-    PcgWorkspace, PreconditionerKind,
+    bicgstab, pcg, AmgPreconditioner, BicgstabWorkspace, CsrMatrix, Ic0Preconditioner,
+    JacobiPreconditioner, PcgWorkspace, PreconditionerKind,
 };
-use crate::simple::Residuals;
+use crate::parallel::ParallelContext;
+use crate::simple::{Residuals, AMG_REBUILD_INTERVAL};
 use crate::solve_control::{SolveControl, SolveProgress};
 
 /// Van Leer TVD limiter function `psi(r) = (r + |r|) / (1 + |r|)`.
@@ -177,6 +178,8 @@ pub fn solve_structured_cavity(
     let mut jac_p = JacobiPreconditioner::new(n);
     let mut bicg_ws = BicgstabWorkspace::new(n);
     let mut pcg_ws = PcgWorkspace::new(n);
+    let mut amg: Option<AmgPreconditioner> = None;
+    let mut amg_age = 0_usize;
 
     let mut u = vec![0.0; n];
     let mut v = vec![0.0; n];
@@ -509,8 +512,32 @@ pub fn solve_structured_cavity(
         for val in p_corr.iter_mut() {
             *val = 0.0;
         }
-        let rep = match config.preconditioner {
-            PreconditionerKind::Ic0 => {
+        let rep = match config.preconditioner.resolve(n) {
+            PreconditionerKind::Amg => {
+                if amg.is_none() || amg_age >= AMG_REBUILD_INTERVAL {
+                    amg = Some(AmgPreconditioner::new(&pmat)?);
+                    amg_age = 0;
+                }
+                amg_age += 1;
+                let amg_ref = match amg.as_mut() {
+                    Some(amg) => amg,
+                    None => {
+                        return Err(CoreError::Numerical(
+                            "AMG hierarchy missing after build".to_owned(),
+                        ))
+                    }
+                };
+                pcg(
+                    &pmat,
+                    &rhs_p,
+                    &mut p_corr,
+                    config.pressure_inner_tolerance,
+                    max_inner,
+                    &mut pcg_ws,
+                    |r, z| amg_ref.solve(r, z, &ParallelContext::serial()),
+                )?
+            }
+            PreconditionerKind::Ic0 | PreconditionerKind::Auto => {
                 ic0.factorize(&pmat)?;
                 pcg(
                     &pmat,

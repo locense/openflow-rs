@@ -39,6 +39,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+def workspace_version():
+    """Current workspace version from Cargo.toml (regression scripts
+    must stay runnable after later version bumps)."""
+    import re as _re
+    text = (ROOT / "Cargo.toml").read_text()
+    match = _re.search(r'^version = "([^"]+)"', text, _re.M)
+    return match.group(1) if match else ""
+
+
 spec = importlib.util.spec_from_file_location(
     "validate_phase3", ROOT / "scripts" / "validate_phase3.py"
 )
@@ -141,7 +150,7 @@ def main() -> int:
     try:
         print("[1] initialize + tools/list (14 tools)")
         info = client.initialize()
-        check(info["serverInfo"]["version"] == "0.7.1",
+        check(info["serverInfo"]["version"] == workspace_version(),
               f"server version {info['serverInfo']['version']}")
         tools = client.request("tools/list", {})["result"]["tools"]
         names = sorted(t["name"] for t in tools)

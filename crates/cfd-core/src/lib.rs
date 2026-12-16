@@ -26,6 +26,7 @@ pub mod gradient;
 pub mod linalg;
 pub mod mesh;
 pub mod mrf;
+pub mod parallel;
 pub mod postprocess;
 pub mod simple;
 pub mod solve_control;
@@ -37,13 +38,14 @@ pub use case::{
     SolverKind, TimeScheme,
 };
 pub use error::{CoreError, CoreResult};
-pub use linalg::PreconditionerKind;
+pub use linalg::{AmgPreconditioner, PreconditionerKind, AMG_AUTO_THRESHOLD};
 pub use mesh::{BoundaryCondition, CellZone, Patch, UnstructuredMesh};
 pub use mrf::MrfConfig;
+pub use parallel::{resolve_threads, ParallelContext, PARALLEL_THRESHOLD};
 pub use simple::{solve_steady, SteadyConfig, SteadyResult};
 pub use solve_control::{ProgressCallback, SolveControl, SolveProgress};
 pub use structured::{solve_structured_cavity, StructuredCavityConfig, StructuredCavityResult};
 pub use transient::{
-    bdf_coefficients, solve_transient, BdfCoefficients, ForceSample, SnapshotCallback,
-    SnapshotView, StepDiagnostics, TransientConfig, TransientResult,
+    bdf_coefficients, bdf_coefficients_variable, solve_transient, BdfCoefficients, ForceSample,
+    SnapshotCallback, SnapshotView, StepDiagnostics, TransientConfig, TransientResult,
 };

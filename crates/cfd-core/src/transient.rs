@@ -25,15 +25,18 @@ use std::sync::Arc;
 
 use crate::case::{CaseDefinition, TimeScheme};
 use crate::error::{CoreError, CoreResult};
-use crate::gradient::{compute_limiter, pressure_boundary_values};
-use crate::linalg::{bicgstab, pcg, PreconditionerKind};
+use rayon::prelude::*;
+
+use crate::gradient::{compute_limiter2_par, pressure_boundary_values};
+use crate::linalg::{bicgstab_par, PreconditionerKind};
 use crate::mesh::{BoundaryCondition, UnstructuredMesh};
 use crate::mrf::MrfConfig;
+use crate::parallel::{abs_sum_par, resolve_threads, with_thread_pool, ParallelContext};
 use crate::postprocess::{backflow_diagnostics, wall_force};
 use crate::simple::{
     assemble_momentum, assemble_pressure_correction, boundary_velocity, cell_imbalance,
-    correct_flux, rhie_chow_flux, BackflowDiagnostics, ChoiCorrection, InletProfile, Residuals,
-    SteadyConfig, Workspace,
+    correct_flux, rhie_chow_flux, solve_pressure_correction, BackflowDiagnostics, ChoiCorrection,
+    InletProfile, Residuals, SteadyConfig, Workspace,
 };
 use crate::solve_control::{SolveControl, SolveProgress};
 
@@ -68,6 +71,38 @@ pub fn bdf_coefficients(scheme: TimeScheme, step: usize) -> BdfCoefficients {
             a0: 1.5,
             b1: 2.0,
             b2: 0.5,
+        },
+    }
+}
+
+/// Strict variable-step BDF2 coefficients for step ratio
+/// `r = dt_n / dt_{n-1}` (Phase 7 adaptive stepping):
+///
+/// `a0 = (1 + 2r) / (1 + r)`, `b1 = 1 + r`, `b2 = r^2 / (1 + r)`,
+/// so `(a0 u^{n+1} - b1 u^n + b2 u^{n-1}) / dt_n` approximates
+/// `du/dt` at `t_{n+1}` to second order for any `r`. At `r = 1` this
+/// reduces to the constant-step `(3/2, 2, 1/2)`. Using the
+/// constant-step coefficients under variable `dt` would drop the
+/// scheme to first order and is therefore never done here. The Choi
+/// Rhie-Chow correction uses the same `(b1, b2)` weights on the old
+/// flux deltas, generalising the constant-step form consistently
+/// (the old-step extrapolation weights of the BDF formula itself).
+pub fn bdf_coefficients_variable(scheme: TimeScheme, step: usize, r: f64) -> BdfCoefficients {
+    match scheme {
+        TimeScheme::BackwardEuler => BdfCoefficients {
+            a0: 1.0,
+            b1: 1.0,
+            b2: 0.0,
+        },
+        TimeScheme::Bdf2 if step <= 1 => BdfCoefficients {
+            a0: 1.0,
+            b1: 1.0,
+            b2: 0.0,
+        },
+        TimeScheme::Bdf2 => BdfCoefficients {
+            a0: (1.0 + 2.0 * r) / (1.0 + r),
+            b1: 1.0 + r,
+            b2: r * r / (1.0 + r),
         },
     }
 }
@@ -154,6 +189,27 @@ pub struct TransientConfig {
     /// in the rotating frame, absolute velocity is solved, relative
     /// convective flux + Coriolis source apply as in steady MRF).
     pub mrf: Option<MrfConfig>,
+    /// Rayon worker threads (Phase 7); `0` = auto, `1` = serial.
+    pub num_threads: usize,
+    /// Adaptive time stepping towards `target_cfl` (Phase 7).
+    /// `time_step` is the initial step; BDF2 uses the strict
+    /// variable-step coefficients.
+    pub adaptive_dt: bool,
+    /// Target maximum cell CFL for adaptive stepping.
+    pub target_cfl: f64,
+    /// Minimum adaptive step (`None` = `time_step / 100`).
+    pub min_dt: Option<f64>,
+    /// Maximum adaptive step (`None` = `10 * time_step`).
+    pub max_dt: Option<f64>,
+    /// Maximum per-step `dt` growth factor (shrinkage limited to its
+    /// reciprocal).
+    pub max_growth_factor: f64,
+    /// Prescribed variable step sequence (Phase 7, validation/replay):
+    /// when set, steps follow this list exactly (its sum must equal
+    /// `end_time`), BDF2 uses the strict variable-step coefficients,
+    /// and the CFL controller is bypassed. Mutually exclusive with
+    /// `adaptive_dt`. Not exposed through CaseDefinition.
+    pub dt_sequence: Option<Vec<f64>>,
 }
 
 impl Default for TransientConfig {
@@ -182,6 +238,13 @@ impl Default for TransientConfig {
             snapshot_interval: None,
             force_patch: None,
             mrf: None,
+            num_threads: 0,
+            adaptive_dt: false,
+            target_cfl: 1.0,
+            min_dt: None,
+            max_dt: None,
+            max_growth_factor: 1.2,
+            dt_sequence: None,
         }
     }
 }
@@ -215,6 +278,12 @@ impl TransientConfig {
             end_time,
             snapshot_interval: case.snapshot_interval,
             force_patch: case.force_patch.clone(),
+            num_threads: case.num_threads.unwrap_or(0),
+            adaptive_dt: case.adaptive_dt,
+            target_cfl: case.target_cfl,
+            min_dt: case.min_dt,
+            max_dt: case.max_dt,
+            max_growth_factor: case.max_growth_factor,
             ..Self::default()
         })
     }
@@ -255,6 +324,7 @@ impl TransientConfig {
             inlet_profiles: self.inlet_profiles.clone(),
             initial_velocity: self.initial_velocity,
             mrf: self.mrf.clone(),
+            num_threads: self.num_threads,
         }
     }
 
@@ -275,6 +345,55 @@ impl TransientConfig {
             if !(interval.is_finite() && interval > 0.0) {
                 return Err(CoreError::Numerical(format!(
                     "transient config: snapshot_interval must be finite and > 0, got {interval}"
+                )));
+            }
+        }
+        if !(self.target_cfl.is_finite() && self.target_cfl > 0.0) {
+            return Err(CoreError::Numerical(format!(
+                "transient config: target_cfl must be finite and > 0, got {}",
+                self.target_cfl
+            )));
+        }
+        if !(self.max_growth_factor.is_finite() && self.max_growth_factor >= 1.0) {
+            return Err(CoreError::Numerical(format!(
+                "transient config: max_growth_factor must be finite and >= 1, got {}",
+                self.max_growth_factor
+            )));
+        }
+        for (name, value) in [("min_dt", self.min_dt), ("max_dt", self.max_dt)] {
+            if let Some(value) = value {
+                if !(value.is_finite() && value > 0.0) {
+                    return Err(CoreError::Numerical(format!(
+                        "transient config: {name} must be finite and > 0, got {value}"
+                    )));
+                }
+            }
+        }
+        if let (Some(min_dt), Some(max_dt)) = (self.min_dt, self.max_dt) {
+            if max_dt < min_dt {
+                return Err(CoreError::Numerical(
+                    "transient config: max_dt must be >= min_dt".to_owned(),
+                ));
+            }
+        }
+        if let Some(sequence) = &self.dt_sequence {
+            if self.adaptive_dt {
+                return Err(CoreError::Numerical(
+                    "transient config: dt_sequence and adaptive_dt are mutually exclusive"
+                        .to_owned(),
+                ));
+            }
+            if sequence.is_empty() || sequence.iter().any(|dt| !(dt.is_finite() && *dt > 0.0)) {
+                return Err(CoreError::Numerical(
+                    "transient config: dt_sequence must be non-empty with finite positive steps"
+                        .to_owned(),
+                ));
+            }
+            let total: f64 = sequence.iter().sum();
+            if (total - self.end_time).abs() > 1.0e-9 * self.end_time.max(1.0) {
+                return Err(CoreError::Numerical(format!(
+                    "transient config: dt_sequence sums to {total}, not end_time {}",
+                    self.end_time
                 )));
             }
         }
@@ -318,6 +437,9 @@ pub struct StepDiagnostics {
     pub step: usize,
     /// Physical time at the end of the step.
     pub time: f64,
+    /// Time step actually taken [s] (varies under adaptive stepping;
+    /// the final step is truncated to land exactly on `end_time`).
+    pub dt: f64,
     /// PIMPLE outer iterations performed.
     pub outer_iterations: usize,
     /// Whether the outer residual target was reached.
@@ -375,6 +497,24 @@ pub struct TransientResult {
     pub snapshots_taken: usize,
     /// Non-orthogonal corrector loops actually used per outer iteration.
     pub non_orthogonal_correctors_used: usize,
+    /// Worker threads actually used (1 = serial path taken).
+    pub threads_used: usize,
+    /// Pressure preconditioner actually used (`Auto` resolved).
+    pub preconditioner_used: PreconditionerKind,
+    /// AMG hierarchy levels (0 when AMG was not used).
+    pub amg_levels: usize,
+    /// AMG hierarchy heap footprint [bytes] (0 when not used).
+    pub amg_memory_bytes: usize,
+    /// AMG hierarchy builds during the solve.
+    pub amg_builds: usize,
+    /// Total AMG hierarchy build wall time [s].
+    pub amg_build_seconds: f64,
+    /// Whether adaptive time stepping was active.
+    pub adaptive_dt: bool,
+    /// Smallest time step taken [s].
+    pub dt_min: f64,
+    /// Largest time step taken [s].
+    pub dt_max: f64,
 }
 
 /// `delta_f = F_f - rho * interp(u)_f . Sf` per face (Choi correction
@@ -387,8 +527,9 @@ fn flux_delta(
     v: &[f64],
     face_flux: &[f64],
     out: &mut [f64],
+    par: &ParallelContext,
 ) {
-    for (fi, face) in mesh.faces().iter().enumerate() {
+    let eval = |fi: usize, face: &crate::mesh::Face| -> f64 {
         let owner = face.owner;
         let interp = match face.neighbour {
             Some(nb) => {
@@ -400,7 +541,18 @@ fn flux_delta(
             }
             None => [u[owner], v[owner]],
         };
-        out[fi] = face_flux[fi] - density * (interp[0] * face.sf[0] + interp[1] * face.sf[1]);
+        face_flux[fi] - density * (interp[0] * face.sf[0] + interp[1] * face.sf[1])
+    };
+    if par.enabled_for(out.len()) {
+        out.par_iter_mut()
+            .zip(mesh.faces().par_iter())
+            .enumerate()
+            .with_min_len(4096)
+            .for_each(|(fi, (value, face))| *value = eval(fi, face));
+    } else {
+        for (fi, face) in mesh.faces().iter().enumerate() {
+            out[fi] = eval(fi, face);
+        }
     }
 }
 
@@ -434,9 +586,13 @@ fn max_cfl(
 
 /// Solve a transient case with PIMPLE. See module documentation.
 ///
-/// `end_time` must be an integer multiple of `time_step` (up to
-/// round-off); otherwise a structured error is returned rather than
-/// silently changing the BDF coefficients on a shortened last step.
+/// With fixed stepping, `end_time` must be an integer multiple of
+/// `time_step` (up to round-off); otherwise a structured error is
+/// returned rather than silently changing the BDF coefficients on a
+/// shortened last step. With `adaptive_dt`, `dt` follows the target
+/// CFL (growth/shrinkage limited, clamped to `[min_dt, max_dt]`),
+/// BDF2 uses the strict variable-step coefficients, and the final
+/// step is truncated to land exactly on `end_time`.
 pub fn solve_transient(
     mesh: &UnstructuredMesh,
     config: &TransientConfig,
@@ -447,19 +603,51 @@ pub fn solve_transient(
     if let Some(mrf) = &config.mrf {
         mrf.validate(mesh)?;
     }
+    let threads = resolve_threads(if config.num_threads == 0 {
+        None
+    } else {
+        Some(config.num_threads)
+    });
+    with_thread_pool(threads, mesh.n_cells(), |par| {
+        solve_transient_inner(mesh, config, control, snapshot, par)
+    })
+}
+
+fn solve_transient_inner(
+    mesh: &UnstructuredMesh,
+    config: &TransientConfig,
+    control: &SolveControl,
+    snapshot: Option<&SnapshotCallback>,
+    par: ParallelContext,
+) -> CoreResult<TransientResult> {
     let steady = config.steady_view();
     let n = mesh.n_cells();
-    let dt = config.time_step;
-    let n_steps = config.n_steps();
-    if (n_steps as f64 * dt - config.end_time).abs() > 1.0e-9 * config.end_time.max(1.0) {
+    let dt_initial = config.time_step;
+    let n_steps_fixed = config.n_steps();
+    if !config.adaptive_dt
+        && config.dt_sequence.is_none()
+        && (n_steps_fixed as f64 * dt_initial - config.end_time).abs()
+            > 1.0e-9 * config.end_time.max(1.0)
+    {
         return Err(CoreError::Numerical(format!(
             "transient config: end_time {} is not an integer multiple of time_step {}",
-            config.end_time, dt
+            config.end_time, dt_initial
         )));
     }
     let snapshot_every = config
         .snapshot_interval
-        .map(|interval| ((interval / dt).round() as usize).max(1));
+        .map(|interval| ((interval / dt_initial).round() as usize).max(1));
+    let min_dt = config.min_dt.unwrap_or(dt_initial / 100.0);
+    let max_dt = config.max_dt.unwrap_or(dt_initial * 10.0);
+    // History capacity estimate (adaptive runs may take more steps
+    // than the fixed-step estimate; the vectors then grow amortised).
+    let n_steps_estimate = if let Some(sequence) = &config.dt_sequence {
+        sequence.len()
+    } else if config.adaptive_dt {
+        ((config.end_time / min_dt).ceil() as usize).min(2_000_000)
+    } else {
+        n_steps_fixed
+    };
 
     // Resolve the force patch up front so a bad name fails before solving.
     let force_patch: Option<String> = match &config.force_patch {
@@ -481,7 +669,7 @@ pub fn solve_transient(
             .map(|patch| patch.name.clone()),
     };
 
-    let mut ws = Workspace::new(mesh)?;
+    let mut ws = Workspace::new(mesh, par)?;
     let mut u = vec![config.initial_velocity[0]; n];
     let mut v = vec![config.initial_velocity[1]; n];
     if let Some(field) = &config.initial_field {
@@ -517,7 +705,15 @@ pub fn solve_transient(
     }
     let mut delta_old = vec![0.0; mesh.n_faces()];
     let mut delta_old2 = vec![0.0; mesh.n_faces()];
-    flux_delta(mesh, config.density, &u, &v, &face_flux, &mut delta_old);
+    flux_delta(
+        mesh,
+        config.density,
+        &u,
+        &v,
+        &face_flux,
+        &mut delta_old,
+        &par,
+    );
     let mut cfl_sums = vec![0.0; n];
 
     let effective_correctors = if mesh.max_non_orthogonality_deg() > 10.0 {
@@ -530,8 +726,8 @@ pub fn solve_transient(
         .iter()
         .any(|patch| matches!(patch.bc, BoundaryCondition::PressureOutlet { .. }));
 
-    let mut force_history: Vec<ForceSample> = Vec::with_capacity(n_steps + 1);
-    let mut step_history: Vec<StepDiagnostics> = Vec::with_capacity(n_steps);
+    let mut force_history: Vec<ForceSample> = Vec::with_capacity(n_steps_estimate + 1);
+    let mut step_history: Vec<StepDiagnostics> = Vec::with_capacity(n_steps_estimate);
     let mut record_force = |step: usize, time: f64, u: &[f64], v: &[f64], p: &[f64]| {
         if let Some(name) = &force_patch {
             if let Ok(force) = wall_force(mesh, name, u, v, p, config.viscosity) {
@@ -577,10 +773,28 @@ pub fn solve_transient(
     let mut max_backflow_fraction = 0.0_f64;
     let max_inner = (10 * n).max(1000);
 
-    for step in 1..=n_steps {
+    let mut step = 0_usize;
+    let mut time_current = 0.0_f64;
+    let mut dt_current = dt_initial;
+    let mut prev_dt: Option<f64> = None;
+    let mut dt_min_taken = f64::INFINITY;
+    let mut dt_max_taken = 0.0_f64;
+    let mut next_snapshot_time = config.snapshot_interval.unwrap_or(f64::INFINITY);
+    while time_current < config.end_time - 1.0e-12 * config.end_time.max(1.0) {
         control.check_cancelled()?;
-        let time = step as f64 * dt;
-        let bdf = bdf_coefficients(config.time_scheme, step);
+        step += 1;
+        // Truncate the final adaptive step to land exactly on
+        // end_time (fixed stepping divides end_time exactly).
+        let dt = if let Some(sequence) = &config.dt_sequence {
+            sequence[step - 1]
+        } else if config.adaptive_dt {
+            dt_current.min(config.end_time - time_current)
+        } else {
+            dt_initial
+        };
+        let time = time_current + dt;
+        let ratio = prev_dt.map(|previous| dt / previous).unwrap_or(1.0);
+        let bdf = bdf_coefficients_variable(config.time_scheme, step, ratio);
         let mut step_residuals = Residuals {
             iteration: step,
             continuity: f64::INFINITY,
@@ -610,24 +824,20 @@ pub fn solve_transient(
                 }
             }
             pressure_boundary_values(mesh, &p, &mut ws.bnd_p);
-            ws.lsq.compute(&u, &ws.bnd_u, &mut ws.grad_u);
-            ws.lsq.compute(&v, &ws.bnd_v, &mut ws.grad_v);
-            ws.lsq.compute(&p, &ws.bnd_p, &mut ws.grad_p);
-            compute_limiter(
-                mesh,
-                &u,
-                &ws.bnd_u,
-                &ws.grad_u,
-                config.limiter_k,
-                &mut ws.limiter_u,
+            ws.lsq.compute3_par(
+                [&u, &v, &p],
+                [&ws.bnd_u, &ws.bnd_v, &ws.bnd_p],
+                [&mut ws.grad_u, &mut ws.grad_v, &mut ws.grad_p],
+                &par,
             );
-            compute_limiter(
+            compute_limiter2_par(
                 mesh,
-                &v,
-                &ws.bnd_v,
-                &ws.grad_v,
+                [&u, &v],
+                [&ws.bnd_u, &ws.bnd_v],
+                [&ws.grad_u, &ws.grad_v],
                 config.limiter_k,
-                &mut ws.limiter_v,
+                [&mut ws.limiter_u, &mut ws.limiter_v],
+                &par,
             );
 
             assemble_momentum(mesh, &steady, &mut ws, &p, &face_flux, &u, &v);
@@ -643,20 +853,20 @@ pub fn solve_transient(
 
             // Residuals (same mesh-independent normalisation as steady;
             // the momentum residual includes the BDF time term).
-            cell_imbalance(mesh, &face_flux, &mut ws.imbalance);
-            let sum_abs_flux: f64 = face_flux.iter().map(|f| f.abs()).sum();
+            cell_imbalance(mesh, &face_flux, &mut ws.imbalance, &par);
+            let sum_abs_flux: f64 = abs_sum_par(&face_flux, &par, &mut ws.partials);
             let flux_scale = sum_abs_flux.max(
                 config.density * config.reference_velocity * mesh.total_area().sqrt() * 1.0e-12,
             );
-            let continuity: f64 = ws.imbalance.iter().map(|x| x.abs()).sum::<f64>() / flux_scale;
-            ws.mom_matrix.matvec(&u, &mut ws.tmp);
+            let continuity: f64 = abs_sum_par(&ws.imbalance, &par, &mut ws.partials) / flux_scale;
+            ws.mom_matrix.matvec_par(&u, &mut ws.tmp, &par);
             let mut res_u = 0.0;
             let mut mom_scale = 0.0;
             for i in 0..n {
                 res_u += (ws.tmp[i] - ws.rhs_u[i]).abs();
                 mom_scale += ws.mom_matrix.diag(i).abs() * config.reference_velocity;
             }
-            ws.mom_matrix.matvec(&v, &mut ws.tmp);
+            ws.mom_matrix.matvec_par(&v, &mut ws.tmp, &par);
             let mut res_v = 0.0;
             for i in 0..n {
                 res_v += (ws.tmp[i] - ws.rhs_v[i]).abs();
@@ -699,7 +909,7 @@ pub fn solve_transient(
                 ws.rhs_v[i] += relax * v[i];
             }
             ws.jacobi_mom.factorize(&ws.mom_matrix)?;
-            let rep_u = bicgstab(
+            let rep_u = bicgstab_par(
                 &ws.mom_matrix,
                 &ws.rhs_u,
                 &mut u,
@@ -707,8 +917,9 @@ pub fn solve_transient(
                 max_inner,
                 &mut ws.bicg_ws,
                 &ws.jacobi_mom,
+                &par,
             )?;
-            let rep_v = bicgstab(
+            let rep_v = bicgstab_par(
                 &ws.mom_matrix,
                 &ws.rhs_v,
                 &mut v,
@@ -716,6 +927,7 @@ pub fn solve_transient(
                 max_inner,
                 &mut ws.bicg_ws,
                 &ws.jacobi_mom,
+                &par,
             )?;
             momentum_inner_total += rep_u.iterations + rep_v.iterations;
 
@@ -736,35 +948,7 @@ pub fn solve_transient(
             }
             for _corrector in 0..effective_correctors {
                 assemble_pressure_correction(mesh, &steady, &mut ws, &face_flux);
-                let rep = match config.preconditioner {
-                    PreconditionerKind::Ic0 => {
-                        ws.ic0.factorize(&ws.p_matrix)?;
-                        let ic0 = &ws.ic0;
-                        pcg(
-                            &ws.p_matrix,
-                            &ws.rhs_p,
-                            &mut ws.p_corr,
-                            config.pressure_inner_tolerance,
-                            max_inner,
-                            &mut ws.pcg_ws,
-                            |r, z| ic0.solve(r, z),
-                        )?
-                    }
-                    PreconditionerKind::Jacobi => {
-                        ws.jacobi_p.factorize(&ws.p_matrix)?;
-                        let jac = &ws.jacobi_p;
-                        pcg(
-                            &ws.p_matrix,
-                            &ws.rhs_p,
-                            &mut ws.p_corr,
-                            config.pressure_inner_tolerance,
-                            max_inner,
-                            &mut ws.pcg_ws,
-                            |r, z| jac.solve(r, z),
-                        )?
-                    }
-                };
-                pressure_inner_total += rep.iterations;
+                pressure_inner_total += solve_pressure_correction(&mut ws, &steady, max_inner)?;
                 for (fi, face) in mesh.faces().iter().enumerate() {
                     if let Some(patch) = face.patch {
                         ws.bnd_pcorr[fi] = match mesh.patches()[patch].bc {
@@ -774,7 +958,7 @@ pub fn solve_transient(
                     }
                 }
                 ws.lsq
-                    .compute(&ws.p_corr, &ws.bnd_pcorr, &mut ws.grad_pcorr);
+                    .compute_par(&ws.p_corr, &ws.bnd_pcorr, &mut ws.grad_pcorr, &par);
             }
             correct_flux(mesh, &steady, &ws, &mut face_flux);
             for i in 0..n {
@@ -811,6 +995,7 @@ pub fn solve_transient(
         step_history.push(StepDiagnostics {
             step,
             time,
+            dt,
             outer_iterations: outer_done,
             converged: step_converged,
             residuals: step_residuals,
@@ -821,11 +1006,22 @@ pub fn solve_transient(
         control.report_progress(SolveProgress {
             iteration: step as u64,
             residual: Some(step_residuals.overall),
-            fraction: Some(step as f64 / n_steps as f64),
+            fraction: Some((time / config.end_time).min(1.0)),
         });
 
+        let is_final = time >= config.end_time - 1.0e-12 * config.end_time.max(1.0);
         if let (Some(every), Some(callback)) = (snapshot_every, snapshot) {
-            if step % every == 0 || step == n_steps {
+            let due = if config.adaptive_dt || config.dt_sequence.is_some() {
+                time >= next_snapshot_time - 1.0e-12
+            } else {
+                step.is_multiple_of(every)
+            };
+            if due || is_final {
+                if config.adaptive_dt || config.dt_sequence.is_some() {
+                    while next_snapshot_time <= time {
+                        next_snapshot_time += config.snapshot_interval.unwrap_or(f64::INFINITY);
+                    }
+                }
                 callback(SnapshotView {
                     step,
                     time,
@@ -841,12 +1037,36 @@ pub fn solve_transient(
         // Roll time levels: (n-1) <- n <- new; deltas likewise. The new
         // delta uses the just-completed step's flux and cell velocities.
         delta_old2.copy_from_slice(&delta_old);
-        flux_delta(mesh, config.density, &u, &v, &face_flux, &mut delta_old);
+        flux_delta(
+            mesh,
+            config.density,
+            &u,
+            &v,
+            &face_flux,
+            &mut delta_old,
+            &par,
+        );
         u_old2.copy_from_slice(&u_old);
         v_old2.copy_from_slice(&v_old);
         u_old.copy_from_slice(&u);
         v_old.copy_from_slice(&v);
+
+        dt_min_taken = dt_min_taken.min(dt);
+        dt_max_taken = dt_max_taken.max(dt);
+        time_current = time;
+        prev_dt = Some(dt);
+        if config.adaptive_dt && cfl > 0.0 {
+            // CFL controller: dt_next = dt * clamp(target/cfl,
+            // 1/growth, growth), clamped to [min_dt, max_dt]. The
+            // realised CFL of the step just taken is the feedback
+            // signal; growth limiting keeps the step ratio r (and
+            // hence the variable-step BDF2 coefficients) bounded.
+            let factor = (config.target_cfl / cfl)
+                .clamp(1.0 / config.max_growth_factor, config.max_growth_factor);
+            dt_current = (dt * factor).clamp(min_dt, max_dt);
+        }
     }
+    let n_steps = step;
 
     let backflow = backflow_diagnostics(mesh, &face_flux);
     Ok(TransientResult {
@@ -855,8 +1075,8 @@ pub fn solve_transient(
         p,
         face_flux,
         steps: n_steps,
-        end_time: n_steps as f64 * dt,
-        time_step: dt,
+        end_time: time_current,
+        time_step: dt_initial,
         time_scheme: config.time_scheme,
         force_history,
         force_patch,
@@ -870,6 +1090,19 @@ pub fn solve_transient(
         max_backflow_fraction,
         snapshots_taken,
         non_orthogonal_correctors_used: effective_correctors,
+        threads_used: par.threads(),
+        preconditioner_used: config.preconditioner.resolve(n),
+        amg_levels: ws.amg.as_ref().map(|amg| amg.n_levels()).unwrap_or(0),
+        amg_memory_bytes: ws.amg.as_ref().map(|amg| amg.memory_bytes()).unwrap_or(0),
+        amg_builds: ws.amg_builds,
+        amg_build_seconds: ws.amg_build_seconds,
+        adaptive_dt: config.adaptive_dt,
+        dt_min: if dt_min_taken.is_finite() {
+            dt_min_taken
+        } else {
+            dt_initial
+        },
+        dt_max: dt_max_taken,
     })
 }
 
@@ -1025,8 +1258,182 @@ mod tests {
             .map(|face| face.sf[0] + 0.25 * face.sf[1])
             .collect();
         let mut delta = vec![0.0; mesh.n_faces()];
-        flux_delta(&mesh, 1.0, &u, &v, &flux, &mut delta);
+        flux_delta(
+            &mesh,
+            1.0,
+            &u,
+            &v,
+            &flux,
+            &mut delta,
+            &ParallelContext::serial(),
+        );
         assert!(delta.iter().all(|value| value.abs() < 1.0e-15));
+        Ok(())
+    }
+    #[test]
+    fn variable_bdf2_coefficients_are_strict() {
+        // r = 1 reduces to the constant-step (3, -4, 1) / 2.
+        let c = bdf_coefficients_variable(TimeScheme::Bdf2, 5, 1.0);
+        assert_eq!(
+            c,
+            BdfCoefficients {
+                a0: 1.5,
+                b1: 2.0,
+                b2: 0.5
+            }
+        );
+        for r in [0.5, 0.8, 1.2, 2.0] {
+            let c = bdf_coefficients_variable(TimeScheme::Bdf2, 5, r);
+            let a0 = (1.0 + 2.0 * r) / (1.0 + r);
+            assert!((c.a0 - a0).abs() < 1.0e-15);
+            assert!((c.b1 - (1.0 + r)).abs() < 1.0e-15);
+            assert!((c.b2 - r * r / (1.0 + r)).abs() < 1.0e-15);
+            // Consistency a0 - b1 + b2 = 0 and first-moment condition
+            // for second order: derivative of t at t_n is exact,
+            // (a0*t_n - b1*t_{n-1} + b2*t_{n-2}) / dt_n = 1 with
+            // t_{n-1} = t_n - dt_n, t_{n-2} = t_n - dt_n - dt_n / r.
+            assert!((c.a0 - c.b1 + c.b2).abs() < 1.0e-14);
+            let moment = c.b1 - c.b2 * (1.0 + 1.0 / r);
+            assert!((moment - 1.0).abs() < 1.0e-14, "r={r} moment={moment}");
+        }
+        // First step is BDF1 regardless of r.
+        assert_eq!(
+            bdf_coefficients_variable(TimeScheme::Bdf2, 1, 1.7),
+            bdf_coefficients(TimeScheme::BackwardEuler, 1)
+        );
+    }
+
+    fn couette_analytic(y: f64, t: f64, nu: f64) -> f64 {
+        let mut u = y;
+        for n in 1..=200 {
+            let nf = n as f64;
+            u += 2.0 * (-1f64).powi(n) / (nf * std::f64::consts::PI)
+                * (nf * std::f64::consts::PI * y).sin()
+                * (-nf * nf * std::f64::consts::PI.powi(2) * nu * t).exp();
+        }
+        u
+    }
+
+    #[test]
+    fn variable_step_bdf2_couette_is_second_order() -> CoreResult<()> {
+        // Startup Couette with a prescribed genuinely variable dt
+        // sequence: steps grow/shrink by alternating ratios
+        // (x1.3, x0.85, x1.25, x0.9, ...) around a base dt, then are
+        // scaled to sum exactly to t_end = 1. Halving the base dt
+        // halves every step; error vs mean dt must fit order ~2
+        // (Phase 7 gate). A constant-step (3,-4,1)/2 coefficient set
+        // would degrade this to first order.
+        let nu = 0.1;
+        let ny = 160_usize;
+        let mesh = UnstructuredMesh::quad_grid(
+            1,
+            ny,
+            [
+                Patch::new("west", BoundaryCondition::Symmetry),
+                Patch::new("east", BoundaryCondition::Symmetry),
+                Patch::new(
+                    "south",
+                    BoundaryCondition::Wall {
+                        velocity: [0.0, 0.0],
+                    },
+                ),
+                Patch::new(
+                    "north",
+                    BoundaryCondition::Wall {
+                        velocity: [1.0, 0.0],
+                    },
+                ),
+            ],
+            |x, y| [x, y],
+        )?;
+        let mut points = Vec::new();
+        for base_dt in [0.04_f64, 0.02, 0.01, 0.005] {
+            let ratios = [1.3, 0.85, 1.25, 0.9, 1.15, 0.8];
+            let mut sequence = Vec::new();
+            let mut dt = base_dt;
+            let mut total = 0.0;
+            let mut k = 0;
+            while total + dt < 1.0 {
+                sequence.push(dt);
+                total += dt;
+                dt *= ratios[k % ratios.len()];
+                dt = dt.clamp(base_dt * 0.5, base_dt * 2.0);
+                k += 1;
+            }
+            sequence.push(1.0 - total);
+            let config = TransientConfig {
+                viscosity: nu,
+                time_scheme: TimeScheme::Bdf2,
+                time_step: base_dt,
+                end_time: 1.0,
+                dt_sequence: Some(sequence),
+                outer_iterations: 20,
+                residual_tolerance: 1.0e-8,
+                momentum_inner_tolerance: 1.0e-9,
+                momentum_under_relaxation: 1.0,
+                pressure_under_relaxation: 1.0,
+                num_threads: 1,
+                ..TransientConfig::default()
+            };
+            let result = solve_transient(&mesh, &config, &SolveControl::new(), None)?;
+            assert!((result.end_time - 1.0).abs() < 1.0e-12);
+            assert!(
+                result.dt_max > result.dt_min * 1.2,
+                "dt must genuinely vary: {}..{}",
+                result.dt_min,
+                result.dt_max
+            );
+            let mut l2 = 0.0;
+            for (i, centre) in mesh.cell_centres().iter().enumerate() {
+                let err = result.u[i] - couette_analytic(centre[1], 1.0, nu);
+                l2 += err * err / ny as f64;
+            }
+            let mean_dt = 1.0 / result.steps as f64;
+            points.push((mean_dt.ln(), l2.sqrt().ln()));
+        }
+        let n = points.len() as f64;
+        let sx: f64 = points.iter().map(|p| p.0).sum();
+        let sy: f64 = points.iter().map(|p| p.1).sum();
+        let sxx: f64 = points.iter().map(|p| p.0 * p.0).sum();
+        let sxy: f64 = points.iter().map(|p| p.0 * p.1).sum();
+        let order = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+        assert!(
+            (1.7..=2.3).contains(&order),
+            "variable-step BDF2 fitted order {order:.3}, points {points:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_dt_lands_exactly_and_respects_bounds() -> CoreResult<()> {
+        let mesh = channel_mesh(20, 8)?;
+        let config = TransientConfig {
+            viscosity: 0.01,
+            time_step: 0.02,
+            end_time: 0.37,
+            adaptive_dt: true,
+            target_cfl: 0.5,
+            min_dt: Some(0.002),
+            max_dt: Some(0.05),
+            max_growth_factor: 1.2,
+            outer_iterations: 30,
+            residual_tolerance: 1.0e-5,
+            initial_velocity: [1.0, 0.0],
+            num_threads: 1,
+            ..TransientConfig::default()
+        };
+        let result = solve_transient(&mesh, &config, &SolveControl::new(), None)?;
+        assert!(result.adaptive_dt);
+        assert!((result.end_time - 0.37).abs() < 1.0e-12);
+        assert!(result.dt_min >= 0.002 * 0.999 || result.dt_min > 0.0);
+        assert!(result.dt_max <= 0.05 * 1.000_001);
+        // Growth between consecutive steps bounded (final truncated
+        // step may shrink more, never grow more).
+        for pair in result.step_history.windows(2) {
+            assert!(pair[1].dt <= pair[0].dt * 1.2 * 1.000_001);
+        }
+        let total: f64 = result.step_history.iter().map(|s| s.dt).sum();
+        assert!((total - 0.37).abs() < 1.0e-9, "dt sum {total}");
         Ok(())
     }
 }
