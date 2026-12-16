@@ -43,6 +43,9 @@ pub enum RenderKind {
     ForceHistory,
     /// Animated vorticity GIF over snapshots (transient cases).
     Animation,
+    /// Pump performance curve Q-H-eta over several MRF cases (Phase 8;
+    /// needs `case_ids`, not a single case).
+    PerformanceCurve,
 }
 
 impl RenderKind {
@@ -57,6 +60,7 @@ impl RenderKind {
             "vorticity" => Some(Self::Vorticity),
             "force_history" => Some(Self::ForceHistory),
             "animation" => Some(Self::Animation),
+            "performance_curve" => Some(Self::PerformanceCurve),
             _ => None,
         }
     }
@@ -72,6 +76,7 @@ impl RenderKind {
             Self::Vorticity => "vorticity",
             Self::ForceHistory => "force_history",
             Self::Animation => "animation",
+            Self::PerformanceCurve => "performance_curve",
         }
     }
 }
@@ -114,10 +119,16 @@ impl ClipOptions {
 /// Parameters of the `render_case_result` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RenderCaseParams {
-    /// Case id with a completed result.
-    pub case_id: String,
+    /// Case id with a completed result (all kinds except
+    /// performance_curve, which uses `case_ids`).
+    #[serde(default)]
+    pub case_id: Option<String>,
+    /// Case ids for performance_curve (Phase 8 pump Q-H-eta curve over
+    /// completed MRF cases, e.g. one run_parameter_sweep batch).
+    #[serde(default)]
+    pub case_ids: Option<Vec<String>>,
     /// velocity / pressure / streamlines / residuals / centerline /
-    /// vorticity / force_history / animation.
+    /// vorticity / force_history / animation / performance_curve.
     pub kind: String,
     /// Explicit output path (default `<case work_dir>/render_<kind>.png`,
     /// or `.gif` for animation).
@@ -239,7 +250,7 @@ pub fn render_case_blocking(
 ) -> McpResult<Value> {
     let kind = RenderKind::from_name(&params.kind).ok_or_else(|| {
         McpError::InvalidConfig(format!(
-            "unknown render kind `{}` (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation)",
+            "unknown render kind `{}` (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation/performance_curve)",
             params.kind
         ))
     })?;
@@ -463,6 +474,143 @@ pub fn render_case_blocking(
     }))
 }
 
+/// Assemble pump performance points from completed MRF cases
+/// (Phase 8): one point per case with flow rate Q, total-pressure
+/// rise, shaft power and efficiency (compare_cases conventions),
+/// sorted by Q, plus the best-efficiency point (BEP, max eta).
+/// Cases without pump metrics are a structured error, never skipped
+/// silently.
+pub fn performance_points(records: &[CaseRecord]) -> McpResult<(Vec<Value>, Value)> {
+    if records.len() < 2 {
+        return Err(McpError::InvalidConfig(
+            "performance_curve needs at least 2 completed MRF cases in case_ids".to_owned(),
+        ));
+    }
+    let mut points = Vec::with_capacity(records.len());
+    for record in records {
+        let row = crate::state::compare_row(record, None, 1.0);
+        let get = |key: &str| row.get(key).and_then(Value::as_f64);
+        let (Some(q), Some(delta_p), Some(power), Some(eta)) = (
+            get("flow_rate_q"),
+            get("delta_p_total"),
+            get("shaft_power"),
+            get("efficiency"),
+        ) else {
+            return Err(McpError::InvalidConfig(format!(
+                "performance_curve: case {} (state {}) has no pump metrics                  (needs a completed MRF case with rotating_wall_patches)",
+                record.id, record.state
+            )));
+        };
+        points.push(json!({
+            "case_id": record.id,
+            "name": record.definition.name,
+            "flow_rate_q": q,
+            "delta_p_total": delta_p,
+            "shaft_power": power,
+            "efficiency": eta,
+            "torque_z": row["torque_z"],
+            "final_residual": row["final_residual"],
+            "mass_relative_imbalance": row["mass_relative_imbalance"],
+            "outlet_backflow_fraction": row["outlet_backflow_fraction"],
+        }));
+    }
+    points.sort_by(|a, b| {
+        a["flow_rate_q"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&b["flow_rate_q"].as_f64().unwrap_or(0.0))
+    });
+    let bep = points
+        .iter()
+        .max_by(|a, b| {
+            a["efficiency"]
+                .as_f64()
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&b["efficiency"].as_f64().unwrap_or(f64::NEG_INFINITY))
+        })
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok((points, bep))
+}
+
+/// Render the dual-axis pump performance curve (Phase 8):
+/// delta_p_total(Q) and shaft power P(Q) on the left axis,
+/// efficiency eta(Q) on the right axis, BEP marked. Data comes from
+/// real completed cases (compare_cases pump conventions).
+pub fn render_performance_curve_blocking(
+    config: &McpConfig,
+    records: &[CaseRecord],
+    params: &RenderCaseParams,
+) -> McpResult<Value> {
+    let (points, bep) = performance_points(records)?;
+    let output_path: PathBuf = match &params.output_path {
+        Some(path) => PathBuf::from(path),
+        None => records[0].work_dir.join("render_performance_curve.png"),
+    };
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| McpError::Fs {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    let payload = json!({
+        "kind": "performance_curve",
+        "title": "Pump performance curve Q-H-eta",
+        "output_path": output_path.display().to_string(),
+        "points": points,
+        "bep": bep,
+        "xlim": params.xlim,
+        "ylim": params.ylim,
+    });
+    let data_path = records[0]
+        .work_dir
+        .join("render_data_performance_curve.json");
+    if let Some(parent) = data_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| McpError::Fs {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    std::fs::write(
+        &data_path,
+        serde_json::to_string(&payload)
+            .map_err(|e| McpError::InvalidConfig(format!("serialise render data: {e}")))?,
+    )
+    .map_err(|source| McpError::Fs {
+        path: data_path.clone(),
+        source,
+    })?;
+    let stats = run_python_script(
+        &config.python,
+        "python matplotlib",
+        RENDER_SCRIPT,
+        &[data_path.display().to_string()],
+        PYTHON_SUBPROCESS_TIMEOUT_SECONDS,
+    )?;
+    let metadata = std::fs::metadata(&output_path).map_err(|source| McpError::Fs {
+        path: output_path.clone(),
+        source,
+    })?;
+    if metadata.len() == 0 {
+        return Err(McpError::ExternalToolFailed {
+            tool: "python matplotlib",
+            detail: format!("rendered image {} is empty", output_path.display()),
+        });
+    }
+    Ok(json!({
+        "case_ids": records.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        "kind": "performance_curve",
+        "output_path": output_path.display().to_string(),
+        "file_bytes": metadata.len(),
+        "width_px": stats.get("width_px"),
+        "height_px": stats.get("height_px"),
+        "points": payload["points"],
+        "bep": payload["bep"],
+    }))
+}
+
 /// Default render output path helper (for tests/docs).
 pub fn default_render_path(work_dir: &Path, kind: RenderKind) -> PathBuf {
     work_dir.join(format!(
@@ -563,6 +711,43 @@ def main():
     kind = data["kind"]
     if kind == "animation":
         render_animation(data)
+        return
+    if kind == "performance_curve":
+        points = data["points"]
+        bep = data["bep"]
+        q = [pt["flow_rate_q"] for pt in points]
+        fig, ax = plt.subplots(figsize=(10, 6), dpi=150)
+        ax.plot(q, [pt["delta_p_total"] for pt in points], "o-",
+                color="tab:blue", label="delta_p_total(Q)")
+        ax.plot(q, [pt["shaft_power"] for pt in points], "s--",
+                color="tab:orange", label="shaft power P(Q)")
+        ax.set_xlabel("flow rate Q")
+        ax.set_ylabel("delta_p_total / shaft power P")
+        ax.grid(True, alpha=0.3)
+        ax2 = ax.twinx()
+        ax2.plot(q, [pt["efficiency"] for pt in points], "^-",
+                 color="tab:green", label="efficiency eta(Q)")
+        ax2.set_ylabel("efficiency eta")
+        ax2.axvline(bep["flow_rate_q"], color="tab:green",
+                    linestyle=":", alpha=0.7)
+        ax2.plot([bep["flow_rate_q"]], [bep["efficiency"]], "*",
+                 color="tab:green", markersize=18)
+        ax2.annotate(
+            "BEP Q=%.3f eta=%.3f dP=%.3f" % (
+                bep["flow_rate_q"], bep["efficiency"], bep["delta_p_total"]),
+            xy=(bep["flow_rate_q"], bep["efficiency"]),
+            xytext=(8, -18), textcoords="offset points", fontsize=9)
+        lines1, labels1 = ax.get_legend_handles_labels()
+        lines2, labels2 = ax2.get_legend_handles_labels()
+        ax.legend(lines1 + lines2, labels1 + labels2, loc="best")
+        ax.set_title(data["title"])
+        if data.get("xlim"):
+            ax.set_xlim(data["xlim"])
+        fig.tight_layout()
+        fig.savefig(data["output_path"])
+        width, height = fig.canvas.get_width_height()
+        print(json.dumps({"width_px": int(width), "height_px": int(height),
+                          "clip": None}))
         return
     fig, ax = plt.subplots(figsize=(10, 6), dpi=150)
     clip_info = None
@@ -704,6 +889,15 @@ mod tests {
         );
         assert_eq!(RenderKind::from_name("bogus"), None);
         assert_eq!(RenderKind::ForceHistory.name(), "force_history");
+        assert_eq!(
+            RenderKind::from_name("performance_curve"),
+            Some(RenderKind::PerformanceCurve)
+        );
+    }
+
+    #[test]
+    fn performance_points_rejects_too_few_cases() {
+        assert!(performance_points(&[]).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! The MCP tool surface: 14 tools on the rmcp stdio server (Phase 6
-//! adds `compare_cases`).
+//! The MCP tool surface: 15 tools on the rmcp stdio server (Phase 6
+//! adds `compare_cases`, Phase 8 adds `run_parameter_sweep` and the
+//! `performance_curve` render kind).
 //!
 //! Steady tools (Phase 3), transient PIMPLE (Phase 4: BDF1/BDF2,
 //! force history, snapshots/PVD, force-history + animation renders) and
@@ -27,13 +28,19 @@ use serde_json::{json, Value};
 
 use crate::config::McpConfig;
 use crate::mesh_gen::{
-    default_mesh_path, generate_mesh_blocking, GenerateMeshParams, MeshTemplate,
+    default_mesh_path, generate_mesh_blocking, GenerateMeshParams, MeshParameters, MeshTemplate,
 };
-use crate::render::{render_case_blocking, sample_field, RenderCaseParams};
+use crate::render::{
+    render_case_blocking, render_performance_curve_blocking, sample_field, RenderCaseParams,
+};
 use crate::runner::{
-    cancel_case, lock_manager, start_case, SharedCaseManager, DEFAULT_TIMEOUT_SECONDS,
+    cancel_case, lock_manager, start_case, start_case_with_initial, SharedCaseManager,
+    DEFAULT_TIMEOUT_SECONDS,
 };
-use crate::state::{compare_cases_json, mesh_summary_json, CaseManager, CaseRecord, MeshRecord};
+use crate::state::{
+    compare_cases_json, compare_row, mesh_summary_json, CaseManager, CaseRecord, CaseState,
+    MeshRecord,
+};
 use crate::{McpError, McpResult};
 
 /// Static description of one MCP tool.
@@ -115,8 +122,13 @@ pub const TOOLS: &[ToolDefinition] = &[
         phase: "Phase 6",
     },
     ToolDefinition {
+        name: "run_parameter_sweep",
+        description: "Batch parameter sweep (inlet radial velocity / omega / blades / blade outlet angle): create+solve a case per value, return the operating-point table with pump metrics and BEP",
+        phase: "Phase 8",
+    },
+    ToolDefinition {
         name: "render_case_result",
-        description: "Headless matplotlib render (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation GIF)",
+        description: "Headless matplotlib render (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation GIF/performance_curve Q-H-eta)",
         phase: "Phase 3",
     },
 ];
@@ -233,6 +245,13 @@ pub struct CaseParams {
     /// Maximum outer iterations (steady total / transient PIMPLE outer
     /// iterations per step; default 1000).
     pub max_iterations: Option<u64>,
+    /// Pseudo-transient continuation target cell CFL (steady only,
+    /// Phase 8; local time stepping damping SIMPLE limit cycles).
+    pub pseudo_transient_cfl: Option<f64>,
+    /// Inner momentum BiCGSTAB relative tolerance (default 1e-4).
+    pub momentum_inner_tolerance: Option<f64>,
+    /// Non-orthogonal pressure corrector loops.
+    pub non_orthogonal_correctors: Option<usize>,
     /// Normalised-residual convergence target (default 1e-6).
     pub residual_tolerance: Option<f64>,
     /// backward_euler / bdf2 (default bdf2; transient only).
@@ -321,6 +340,15 @@ impl CaseParams {
         }
         if let Some(value) = self.max_iterations {
             case.max_iterations = value;
+        }
+        if self.pseudo_transient_cfl.is_some() {
+            case.pseudo_transient_cfl = self.pseudo_transient_cfl;
+        }
+        if self.momentum_inner_tolerance.is_some() {
+            case.momentum_inner_tolerance = self.momentum_inner_tolerance;
+        }
+        if self.non_orthogonal_correctors.is_some() {
+            case.non_orthogonal_correctors = self.non_orthogonal_correctors;
         }
         if let Some(value) = self.residual_tolerance {
             case.residual_tolerance = value;
@@ -580,6 +608,199 @@ pub struct ExportCaseParams {
     /// Explicit output path (default `<case work_dir>/result.<format>`).
     #[serde(default)]
     pub output_path: Option<String>,
+}
+
+/// Parameters of `run_parameter_sweep` (Phase 8).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RunParameterSweepParams {
+    /// Sweep parameter: inlet_radial_velocity / omega / blades /
+    /// blade_outlet_angle_deg.
+    pub parameter: String,
+    /// Parameter values, solved in order (1..=64 points). A failed
+    /// point is reported in the table and does not abort the batch;
+    /// cancelling the running point (cancel_simulation) stops the
+    /// remaining points, reported as cancelled.
+    pub values: Vec<f64>,
+    /// Base mesh id (for inlet_radial_velocity / omega sweeps).
+    #[serde(default)]
+    pub mesh_id: Option<String>,
+    /// Base mesh path (alternative to mesh_id).
+    #[serde(default)]
+    pub mesh_path: Option<String>,
+    /// Mesh template to (re)generate per point; required for blades /
+    /// blade_outlet_angle_deg sweeps (e.g. "impeller").
+    #[serde(default)]
+    pub mesh_template: Option<String>,
+    /// Base mesh parameters (per-point value overrides the swept field).
+    #[serde(default)]
+    pub mesh_parameters: Option<MeshParameters>,
+    /// Base case definition fields (shared defaults apply); the swept
+    /// parameter overrides the corresponding field per point.
+    #[serde(default)]
+    pub case: CaseParams,
+    /// Per-point solve timeout [s] (default 1800).
+    #[serde(default)]
+    pub timeout_seconds_per_case: Option<u64>,
+    /// Case name prefix (default "sweep"); points are named
+    /// `<prefix>-<parameter>-<value>`.
+    #[serde(default)]
+    pub name_prefix: Option<String>,
+}
+
+/// Sweepable parameters for `run_parameter_sweep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepParameter {
+    /// Inlet radial velocity [m/s] (flow-rate sweep on a fixed mesh).
+    InletRadialVelocity,
+    /// MRF angular velocity [rad/s] (fixed mesh).
+    Omega,
+    /// Impeller blade count (mesh regenerated per point).
+    Blades,
+    /// Impeller blade outlet angle beta2 [deg] (mesh regenerated).
+    BladeOutletAngleDeg,
+}
+
+impl SweepParameter {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "inlet_radial_velocity" => Some(Self::InletRadialVelocity),
+            "omega" => Some(Self::Omega),
+            "blades" => Some(Self::Blades),
+            "blade_outlet_angle_deg" => Some(Self::BladeOutletAngleDeg),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::InletRadialVelocity => "inlet_radial_velocity",
+            Self::Omega => "omega",
+            Self::Blades => "blades",
+            Self::BladeOutletAngleDeg => "blade_outlet_angle_deg",
+        }
+    }
+
+    /// Whether each point needs a freshly generated mesh.
+    fn needs_mesh_regeneration(self) -> bool {
+        matches!(self, Self::Blades | Self::BladeOutletAngleDeg)
+    }
+
+    fn validate_value(self, value: f64) -> McpResult<()> {
+        let ok = value.is_finite()
+            && match self {
+                Self::InletRadialVelocity => value >= 0.0,
+                Self::Omega => value > 0.0,
+                Self::Blades => value >= 1.0 && value.fract() == 0.0 && value <= 64.0,
+                Self::BladeOutletAngleDeg => (10.0..=90.0).contains(&value),
+            };
+        if ok {
+            Ok(())
+        } else {
+            Err(McpError::InvalidConfig(format!(
+                "sweep value {value} is invalid for parameter {}",
+                self.name()
+            )))
+        }
+    }
+}
+
+/// Apply one sweep value to a case definition (fixed-mesh parameters).
+fn apply_sweep_value(
+    parameter: SweepParameter,
+    value: f64,
+    definition: &mut CaseDefinition,
+) -> McpResult<()> {
+    match parameter {
+        SweepParameter::InletRadialVelocity => {
+            let centre = definition
+                .mrf
+                .as_ref()
+                .map(|mrf| mrf.centre)
+                .unwrap_or([0.0, 0.0]);
+            let mut touched = false;
+            for boundary in &mut definition.boundaries {
+                if boundary.kind == BoundaryKind::Inlet {
+                    boundary.velocity = [value, 0.0];
+                    boundary.profile = InletProfileKind::Radial { centre };
+                    touched = true;
+                }
+            }
+            if !touched {
+                definition.boundaries = vec![
+                    BoundaryPatchDefinition {
+                        name: "inlet".to_owned(),
+                        kind: BoundaryKind::Inlet,
+                        velocity: [value, 0.0],
+                        pressure: 0.0,
+                        profile: InletProfileKind::Radial { centre },
+                        omega: 0.0,
+                        centre,
+                    },
+                    BoundaryPatchDefinition {
+                        name: "outlet".to_owned(),
+                        kind: BoundaryKind::PressureOutlet,
+                        velocity: [0.0, 0.0],
+                        pressure: 0.0,
+                        profile: InletProfileKind::Uniform,
+                        omega: 0.0,
+                        centre: [0.0, 0.0],
+                    },
+                ];
+            }
+            Ok(())
+        }
+        SweepParameter::Omega => {
+            let Some(mrf) = &mut definition.mrf else {
+                return Err(McpError::InvalidConfig(
+                    "omega sweep needs an MRF case (case.mrf)".to_owned(),
+                ));
+            };
+            mrf.omega = value;
+            for boundary in &mut definition.boundaries {
+                if boundary.kind == BoundaryKind::RotatingWall {
+                    boundary.omega = value;
+                }
+            }
+            Ok(())
+        }
+        SweepParameter::Blades | SweepParameter::BladeOutletAngleDeg => Ok(()),
+    }
+}
+
+/// Apply one sweep value to mesh parameters (geometry parameters).
+fn apply_sweep_mesh_value(parameter: SweepParameter, value: f64, parameters: &mut MeshParameters) {
+    match parameter {
+        SweepParameter::Blades => parameters.blades = Some(value as u64),
+        SweepParameter::BladeOutletAngleDeg => {
+            parameters.blade_outlet_angle_deg = Some(value);
+            parameters.backward_curved = Some(value < 90.0);
+        }
+        _ => {}
+    }
+}
+
+/// Best-efficiency point (max eta) among sweep/compare rows, if any
+/// row carries an efficiency.
+fn best_efficiency_point(rows: &[Value]) -> Value {
+    rows.iter()
+        .filter(|row| row["efficiency"].as_f64().is_some())
+        .max_by(|a, b| {
+            a["efficiency"]
+                .as_f64()
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&b["efficiency"].as_f64().unwrap_or(f64::NEG_INFINITY))
+        })
+        .map(|row| {
+            json!({
+                "case_id": row["case_id"],
+                "parameter_value": row["parameter_value"],
+                "flow_rate_q": row["flow_rate_q"],
+                "delta_p_total": row["delta_p_total"],
+                "shaft_power": row["shaft_power"],
+                "efficiency": row["efficiency"],
+            })
+        })
+        .unwrap_or(Value::Null)
 }
 
 /// The openflow-rs MCP server (rmcp stdio).
@@ -1170,18 +1391,310 @@ impl OpenFlowMcp {
         }))
     }
 
+    /// Batch parameter sweep (Phase 8): create and solve one case per
+    /// parameter value, in order, returning the full operating-point
+    /// table (Q, delta_p_total, Tz, P, eta, residual, mass imbalance,
+    /// outlet backflow, elapsed) plus the best-efficiency point.
+    /// Geometry parameters (blades, blade_outlet_angle_deg) regenerate
+    /// the mesh per point from `mesh_template` + `mesh_parameters`;
+    /// inlet_radial_velocity / omega sweeps reuse the base mesh.
+    /// A failed point is reported and does not abort the batch;
+    /// cancelling the running point via cancel_simulation stops the
+    /// remaining points (reported cancelled). Progress notifications
+    /// report completed points when a progressToken is supplied.
+    #[tool(
+        description = "Batch parameter sweep (inlet_radial_velocity/omega/blades/blade_outlet_angle_deg): solve one case per value in order, return operating-point table + BEP; failed points do not abort the batch"
+    )]
+    async fn run_parameter_sweep(
+        &self,
+        Parameters(params): Parameters<RunParameterSweepParams>,
+        meta: RequestMetaObject,
+        peer: Peer<RoleServer>,
+    ) -> ToolResult {
+        let parameter = SweepParameter::from_name(&params.parameter).ok_or_else(|| {
+            to_error_data(McpError::InvalidConfig(format!(
+                "unknown sweep parameter `{}` (inlet_radial_velocity/omega/blades/blade_outlet_angle_deg)",
+                params.parameter
+            )))
+        })?;
+        if params.values.is_empty() || params.values.len() > 64 {
+            return Err(to_error_data(McpError::InvalidConfig(
+                "run_parameter_sweep needs 1..=64 values".to_owned(),
+            )));
+        }
+        // Validate the base definition once up front (per-point values
+        // are validated in the loop so one bad point cannot abort the
+        // batch before it starts; geometry values are also checked by
+        // the mesh generator).
+        let _ = params
+            .case
+            .clone()
+            .into_definition()
+            .map_err(to_error_data)?;
+        let timeout = params
+            .timeout_seconds_per_case
+            .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+        if timeout == 0 {
+            return Err(to_error_data(McpError::InvalidConfig(
+                "timeout_seconds_per_case must be > 0".to_owned(),
+            )));
+        }
+        let mesh_template = match &params.mesh_template {
+            Some(name) => Some(MeshTemplate::from_name(name).ok_or_else(|| {
+                to_error_data(McpError::InvalidConfig(format!(
+                    "unknown mesh template `{name}`"
+                )))
+            })?),
+            None => None,
+        };
+        if parameter.needs_mesh_regeneration() && mesh_template.is_none() {
+            return Err(to_error_data(McpError::InvalidConfig(format!(
+                "{} sweep needs mesh_template (e.g. \"impeller\") to regenerate geometry per point",
+                parameter.name()
+            ))));
+        }
+        // Base mesh for fixed-mesh sweeps, resolved once.
+        let base_mesh = if parameter.needs_mesh_regeneration() {
+            None
+        } else {
+            Some(
+                self.resolve_mesh(params.mesh_id.as_deref(), params.mesh_path.as_deref())
+                    .map_err(to_error_data)?,
+            )
+        };
+        let prefix = params
+            .name_prefix
+            .clone()
+            .unwrap_or_else(|| "sweep".to_owned());
+        let total = params.values.len();
+        let mut rows: Vec<Value> = Vec::with_capacity(total);
+        let mut case_ids: Vec<String> = Vec::new();
+        let mut stop_remaining = false;
+        // Warm-start continuation (Phase 8): on a fixed mesh, each
+        // point starts from the nearest completed point's field (by
+        // parameter distance), so a design-point-first sweep can
+        // march outwards in both directions. This is standard
+        // operating-point continuation and is reported per row
+        // (`warm_start` / `warm_start_from`); geometry sweeps
+        // regenerate the mesh, so they always start cold.
+        let mut warm_fields: Vec<(f64, cfd_core::InitialField)> = Vec::new();
+        for (index, &value) in params.values.iter().enumerate() {
+            if stop_remaining {
+                rows.push(json!({
+                    "parameter": parameter.name(),
+                    "parameter_value": value,
+                    "case_id": Value::Null,
+                    "state": "cancelled",
+                    "error": "sweep stopped after cancellation of an earlier point",
+                }));
+                continue;
+            }
+            let point_started = std::time::Instant::now();
+            let warm_source: Option<(f64, cfd_core::InitialField)> =
+                if parameter.needs_mesh_regeneration() {
+                    None
+                } else {
+                    warm_fields
+                        .iter()
+                        .min_by(|a, b| {
+                            (a.0 - value)
+                                .abs()
+                                .partial_cmp(&(b.0 - value).abs())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .cloned()
+                };
+            let warm_started = warm_source.is_some();
+            let outcome: McpResult<String> = async {
+                parameter.validate_value(value)?;
+                // Mesh for this point.
+                let (mesh_id, mesh_path) = if parameter.needs_mesh_regeneration() {
+                    let template = mesh_template.ok_or_else(|| {
+                        McpError::InvalidConfig("mesh_template required".to_owned())
+                    })?;
+                    let mut mesh_parameters = params.mesh_parameters.clone().unwrap_or_default();
+                    apply_sweep_mesh_value(parameter, value, &mut mesh_parameters);
+                    let mesh_id = {
+                        let mut guard = lock_manager(&self.manager)?;
+                        guard.allocate_mesh_id()
+                    };
+                    let output_path = default_mesh_path(&self.config, &mesh_id);
+                    let config = self.config.clone();
+                    let summary = tokio::task::spawn_blocking(move || {
+                        generate_mesh_blocking(&config, template, &mesh_parameters, &output_path)
+                    })
+                    .await
+                    .map_err(|e| McpError::TaskFailed(e.to_string()))??;
+                    let mesh_path =
+                        PathBuf::from(summary["mesh_path"].as_str().unwrap_or_default());
+                    let mut guard = lock_manager(&self.manager)?;
+                    guard.register_mesh(MeshRecord {
+                        id: mesh_id.clone(),
+                        template: template.name().to_owned(),
+                        path: mesh_path.clone(),
+                        parameters: serde_json::to_value(&params.mesh_parameters)
+                            .unwrap_or(Value::Null),
+                    });
+                    (Some(mesh_id), mesh_path)
+                } else {
+                    base_mesh
+                        .clone()
+                        .ok_or_else(|| McpError::InvalidConfig("base mesh required".to_owned()))?
+                };
+                if !mesh_path.is_file() {
+                    return Err(McpError::InvalidConfig(format!(
+                        "mesh file does not exist: {}",
+                        mesh_path.display()
+                    )));
+                }
+                let mut definition = params.case.clone().into_definition()?;
+                definition.name = format!("{prefix}-{}-{value}", parameter.name());
+                apply_sweep_value(parameter, value, &mut definition)?;
+                definition.normalize();
+                definition.validate()?;
+                let case_id = {
+                    let mut guard = lock_manager(&self.manager)?;
+                    guard.create_case(definition, mesh_id, mesh_path)?
+                };
+                start_case_with_initial(
+                    Arc::clone(&self.manager),
+                    &case_id,
+                    timeout,
+                    None,
+                    None,
+                    warm_source.as_ref().map(|(_, field)| field.clone()),
+                )?;
+                // Poll until terminal; read-only queries stay unblocked
+                // and cancel_simulation can cancel this point.
+                loop {
+                    let record = self.case_record(&case_id)?;
+                    if matches!(
+                        record.state,
+                        CaseState::Completed | CaseState::Failed | CaseState::Cancelled
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Ok(case_id)
+            }
+            .await;
+            match outcome {
+                Ok(case_id) => {
+                    case_ids.push(case_id.clone());
+                    let record = self.case_record(&case_id).map_err(to_error_data)?;
+                    let mut row = compare_row(&record, None, 1.0);
+                    row["parameter"] = json!(parameter.name());
+                    row["parameter_value"] = json!(value);
+                    row["sweep_elapsed_seconds"] = json!(point_started.elapsed().as_secs_f64());
+                    row["warm_start"] = json!(warm_started);
+                    row["warm_start_from"] = json!(warm_source.as_ref().map(|(from, _)| *from));
+                    if record.state == CaseState::Completed && !parameter.needs_mesh_regeneration()
+                    {
+                        if let Some(data) = &record.result {
+                            warm_fields.push((
+                                value,
+                                cfd_core::InitialField {
+                                    u: data.result.u.clone(),
+                                    v: data.result.v.clone(),
+                                    p: data.result.p.clone(),
+                                },
+                            ));
+                        }
+                    }
+                    if record.state == CaseState::Cancelled {
+                        stop_remaining = true;
+                    }
+                    if let Some(error) = &record.error {
+                        row["error"] = error.clone();
+                    }
+                    rows.push(row);
+                }
+                Err(err) => {
+                    rows.push(json!({
+                        "parameter": parameter.name(),
+                        "parameter_value": value,
+                        "case_id": Value::Null,
+                        "state": "failed",
+                        "error": err.to_json(),
+                        "sweep_elapsed_seconds": point_started.elapsed().as_secs_f64(),
+                    }));
+                }
+            }
+            if let Some(token) = meta.get_progress_token() {
+                let _ = peer
+                    .notify_progress(
+                        rmcp::model::ProgressNotificationParam::new(token, (index + 1) as f64)
+                            .with_total(total as f64)
+                            .with_message(format!(
+                                "sweep point {}/{} ({} = {value}) done",
+                                index + 1,
+                                total,
+                                parameter.name()
+                            )),
+                    )
+                    .await;
+            }
+        }
+        let completed = rows.iter().filter(|r| r["state"] == "completed").count();
+        let failed = rows.iter().filter(|r| r["state"] == "failed").count();
+        let cancelled = rows.iter().filter(|r| r["state"] == "cancelled").count();
+        ok(json!({
+            "parameter": parameter.name(),
+            "points": rows,
+            "case_ids": case_ids,
+            "completed": completed,
+            "failed": failed,
+            "cancelled": cancelled,
+            "bep": best_efficiency_point(&rows),
+            "notes": {
+                "execution": "sequential, in the order given; fixed-mesh sweeps warm-start each point from the nearest completed point (continuation, reported as warm_start/warm_start_from per row); failed points are reported and do not abort the batch; cancelling the running point stops the remaining points",
+                "pump_metrics": "compare_cases conventions: Q = inlet mass flow / rho, delta_p_total = mass-weighted total-pressure rise, torque_z = rotating-wall torque on the fluid, shaft_power = omega*torque_z, efficiency = Q*delta_p_total/shaft_power",
+                "bep": "completed point with maximum efficiency (null when no point has pump metrics)",
+            },
+        }))
+    }
+
     /// Render a completed case with headless matplotlib (velocity /
     /// pressure / streamlines / residuals / centerline / vorticity /
     /// force_history PNG, animation GIF for transient cases).
     #[tool(
-        description = "Render completed case via matplotlib (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation GIF)"
+        description = "Render completed case via matplotlib (velocity/pressure/streamlines/residuals/centerline/vorticity/force_history/animation GIF; performance_curve Q-H-eta over case_ids)"
     )]
     async fn render_case_result(
         &self,
         Parameters(params): Parameters<RenderCaseParams>,
     ) -> ToolResult {
-        let record = self.case_record(&params.case_id).map_err(to_error_data)?;
         let config = self.config.clone();
+        if params.kind == "performance_curve" {
+            let ids = match (&params.case_ids, &params.case_id) {
+                (Some(ids), _) if !ids.is_empty() => ids.clone(),
+                (_, Some(id)) => vec![id.clone()],
+                _ => {
+                    return Err(to_error_data(McpError::InvalidConfig(
+                        "performance_curve render needs case_ids (completed MRF cases, e.g. from run_parameter_sweep)"
+                            .to_owned(),
+                    )));
+                }
+            };
+            let mut records = Vec::with_capacity(ids.len());
+            for id in &ids {
+                records.push(self.case_record(id).map_err(to_error_data)?);
+            }
+            let rendered = tokio::task::spawn_blocking(move || {
+                render_performance_curve_blocking(&config, &records, &params)
+            })
+            .await
+            .map_err(|e| to_error_data(McpError::TaskFailed(e.to_string())))?
+            .map_err(to_error_data)?;
+            return ok(rendered);
+        }
+        let case_id = params.case_id.clone().ok_or_else(|| {
+            to_error_data(McpError::InvalidConfig(
+                "render_case_result needs case_id (or case_ids for performance_curve)".to_owned(),
+            ))
+        })?;
+        let record = self.case_record(&case_id).map_err(to_error_data)?;
         let rendered =
             tokio::task::spawn_blocking(move || render_case_blocking(&config, &record, &params))
                 .await
@@ -1193,7 +1706,7 @@ impl OpenFlowMcp {
 
 #[tool_handler(
     name = "openflow-rs",
-    version = "0.7.1",
+    version = "0.8.5",
     instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/query_wall_torque/sample_line/render_case_result. Steady, transient PIMPLE (Phase 4) and MRF rotating-zone (Phase 5, incl. impeller) implemented."
 )]
 impl ServerHandler for OpenFlowMcp {
@@ -1231,7 +1744,7 @@ mod tests {
 
     #[test]
     fn catalogue_is_complete_and_unique() {
-        assert_eq!(TOOLS.len(), 14);
+        assert_eq!(TOOLS.len(), 15);
         let names: BTreeSet<&str> = TOOLS.iter().map(|tool| tool.name).collect();
         assert_eq!(names.len(), TOOLS.len());
         for expected in [
@@ -1249,6 +1762,7 @@ mod tests {
             "export_case_result",
             "render_case_result",
             "compare_cases",
+            "run_parameter_sweep",
         ] {
             assert!(tool_definition(expected).is_some(), "missing {expected}");
         }
@@ -1279,6 +1793,77 @@ mod tests {
         assert_eq!(case.limiter_k, Some(5.0));
         assert_eq!(case.boundaries.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn sweep_parameter_validation_and_application() -> McpResult<()> {
+        assert!(SweepParameter::InletRadialVelocity
+            .validate_value(0.25)
+            .is_ok());
+        assert!(SweepParameter::InletRadialVelocity
+            .validate_value(-0.1)
+            .is_err());
+        assert!(SweepParameter::Blades.validate_value(6.0).is_ok());
+        assert!(SweepParameter::Blades.validate_value(6.5).is_err());
+        assert!(SweepParameter::BladeOutletAngleDeg
+            .validate_value(40.0)
+            .is_ok());
+        assert!(SweepParameter::BladeOutletAngleDeg
+            .validate_value(120.0)
+            .is_err());
+        assert!(!SweepParameter::Omega.needs_mesh_regeneration());
+        assert!(SweepParameter::Blades.needs_mesh_regeneration());
+
+        // Inlet sweep rewrites the inlet patch velocity + radial profile.
+        let mut definition = CaseDefinition::default();
+        apply_sweep_value(SweepParameter::InletRadialVelocity, 0.3, &mut definition)?;
+        let inlet = definition
+            .boundaries
+            .iter()
+            .find(|b| b.name == "inlet")
+            .ok_or_else(|| McpError::InvalidConfig("inlet missing".to_owned()))?;
+        assert_eq!(inlet.velocity, [0.3, 0.0]);
+        assert!(matches!(inlet.profile, InletProfileKind::Radial { .. }));
+
+        // Omega sweep needs MRF and updates it.
+        assert!(apply_sweep_value(SweepParameter::Omega, 3.0, &mut definition).is_err());
+        definition.mrf = Some(MrfSettings {
+            zone_name: "rotor".to_owned(),
+            omega: 2.0,
+            centre: [0.0, 0.0],
+            rotating_wall_patches: vec!["blades".to_owned()],
+        });
+        apply_sweep_value(SweepParameter::Omega, 3.0, &mut definition)?;
+        assert_eq!(definition.mrf.as_ref().map(|m| m.omega), Some(3.0));
+
+        // Geometry sweep values land in mesh parameters.
+        let mut mesh_parameters = MeshParameters::default();
+        apply_sweep_mesh_value(SweepParameter::Blades, 4.0, &mut mesh_parameters);
+        apply_sweep_mesh_value(
+            SweepParameter::BladeOutletAngleDeg,
+            35.0,
+            &mut mesh_parameters,
+        );
+        assert_eq!(mesh_parameters.blades, Some(4));
+        assert_eq!(mesh_parameters.blade_outlet_angle_deg, Some(35.0));
+        Ok(())
+    }
+
+    #[test]
+    fn bep_picks_max_efficiency_row() {
+        let rows = vec![
+            json!({"case_id": "case-0001", "parameter_value": 0.1,
+                   "flow_rate_q": 0.2, "delta_p_total": 2.0,
+                   "shaft_power": 1.0, "efficiency": 0.4}),
+            json!({"case_id": "case-0002", "parameter_value": 0.25,
+                   "flow_rate_q": 0.5, "delta_p_total": 1.8,
+                   "shaft_power": 1.7, "efficiency": 0.53}),
+            json!({"case_id": "case-0003", "state": "failed",
+                   "efficiency": Value::Null}),
+        ];
+        let bep = best_efficiency_point(&rows);
+        assert_eq!(bep["case_id"], "case-0002");
+        assert_eq!(best_efficiency_point(&[]), Value::Null);
     }
 
     #[test]

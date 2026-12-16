@@ -31,7 +31,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cfd-cli"
-version = "0.8.0"
+version = "0.8.5"
 dependencies = [
  "cfd-core",
  "cfd-io",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "cfd-core"
-version = "0.8.0"
+version = "0.8.5"
 dependencies = [
  "rayon",
  "serde",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "cfd-io"
-version = "0.8.0"
+version = "0.8.5"
 dependencies = [
  "cfd-core",
  "serde",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "cfd-mcp"
-version = "0.8.0"
+version = "0.8.5"
 dependencies = [
  "cfd-core",
  "cfd-io",

@@ -192,7 +192,12 @@ def impeller_section(example: Path, client: McpClient, surface_size: float):
             "parameters": {"blades": blades, "surface_size": surface_size,
                            "inner_radius": R_EYE, "outer_radius": R_OUTER,
                            "blade_tip_radius": R_TIP,
-                           "rotor_radius": R_INTERFACE},
+                           "rotor_radius": R_INTERFACE,
+                           # Phase 8 default is backward-curved
+                           # (beta2=40); Phase 5 regression pins the
+                           # radial straight blade explicitly.
+                           "blade_outlet_angle_deg": 90.0,
+                           "backward_curved": False},
         })
         check("_error" not in mesh,
               f"generate_mesh impeller{blades}: {mesh.get('_error')}")

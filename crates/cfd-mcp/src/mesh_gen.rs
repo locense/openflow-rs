@@ -10,7 +10,8 @@
 //! expansion, Phase 2 geometry), `cylinder` (mirror half-domain by
 //! default, Phase 2 geometry; `full_domain=true` gives the full domain
 //! y in [-15D, 15D] for transient vortex shedding, Phase 4), `impeller`
-//! (2D centrifugal impeller: hub eye inlet, radial blades in a rotating
+//! (2D centrifugal impeller: hub eye inlet, backward-curved blades
+//! (Phase 8, `blade_outlet_angle_deg`, default 40 deg; 90 = radial) in a rotating
 //! `rotor` zone, stationary `stator` annulus to the outer outlet —
 //! co-node MRF interface, Phase 5) and `custom_geo`
 //! (user-supplied Gmsh `.geo` script text or path).
@@ -110,6 +111,18 @@ pub struct MeshParameters {
     /// Rotor/stator MRF interface radius (impeller template, default
     /// 0.85; must exceed the blade tip radius).
     pub rotor_radius: Option<f64>,
+    /// Blade outlet angle beta2 [deg], measured from the tangential
+    /// direction (impeller template, Phase 8): 90 = radial straight
+    /// blade (Phase 5 geometry), 30-45 = backward-curved (default 40).
+    /// The camber angle blends from a near-radial inlet angle to beta2
+    /// at the tip (log-spiral family); values outside [10, 90] are
+    /// rejected with a structured error.
+    pub blade_outlet_angle_deg: Option<f64>,
+    /// Backward-curved blades (impeller template, Phase 8): `true`
+    /// (default) uses `blade_outlet_angle_deg` (default 40 deg);
+    /// `false` forces radial straight blades (beta2 = 90 deg) unless
+    /// an explicit angle is given.
+    pub backward_curved: Option<bool>,
     /// Gmsh `.geo` script text (custom_geo template).
     pub geo_script: Option<String>,
     /// Path to an existing `.geo` file (custom_geo template).
@@ -153,6 +166,9 @@ pub fn generate_mesh_blocking(
                 source,
             })?;
         }
+    }
+    if template == MeshTemplate::Impeller {
+        validate_impeller_parameters(parameters)?;
     }
     let mut params_json = serde_json::to_value(parameters)
         .map_err(|e| McpError::InvalidConfig(format!("serialise mesh parameters: {e}")))?;
@@ -205,6 +221,71 @@ pub fn generate_mesh_blocking(
     summary["file_bytes"] = json!(metadata.len());
     summary["gmsh_stats"] = stats;
     Ok(summary)
+}
+
+/// Effective blade outlet angle [deg] for the impeller template:
+/// explicit angle wins; `backward_curved=false` means radial (90);
+/// otherwise the Phase 8 backward-curved default of 40 degrees.
+pub fn effective_blade_outlet_angle_deg(parameters: &MeshParameters) -> f64 {
+    if let Some(angle) = parameters.blade_outlet_angle_deg {
+        angle
+    } else if parameters.backward_curved == Some(false) {
+        90.0
+    } else {
+        40.0
+    }
+}
+
+/// Structured validation of impeller geometry parameters (Phase 8).
+/// The embedded Gmsh script repeats these checks; validating in Rust
+/// first gives a precise structured error before any subprocess runs.
+pub fn validate_impeller_parameters(parameters: &MeshParameters) -> McpResult<()> {
+    let ri = parameters.inner_radius.unwrap_or(0.35);
+    let ro = parameters.outer_radius.unwrap_or(1.0);
+    let r_tip = parameters.blade_tip_radius.unwrap_or(0.80);
+    let r_int = parameters.rotor_radius.unwrap_or(0.85);
+    let thickness = parameters.blade_thickness.unwrap_or(0.03);
+    let blades = parameters.blades.unwrap_or(6);
+    let beta2 = effective_blade_outlet_angle_deg(parameters);
+    let invalid = |detail: String| McpError::InvalidConfig(format!("impeller: {detail}"));
+    for (name, value) in [
+        ("inner_radius", ri),
+        ("outer_radius", ro),
+        ("blade_tip_radius", r_tip),
+        ("rotor_radius", r_int),
+        ("blade_thickness", thickness),
+        ("blade_outlet_angle_deg", beta2),
+    ] {
+        if !value.is_finite() {
+            return Err(invalid(format!("{name} must be finite, got {value}")));
+        }
+    }
+    if !(0.0 < ri && ri < r_tip && r_tip < r_int && r_int < ro) {
+        return Err(invalid(format!(
+            "need 0 < inner_radius ({ri}) < blade_tip_radius ({r_tip})              < rotor_radius ({r_int}) < outer_radius ({ro}); for a longer              vaneless diffuser set outer_radius in [1.5, 1.8]"
+        )));
+    }
+    if !(1..=64).contains(&blades) {
+        return Err(invalid(format!("blades must be in [1, 64], got {blades}")));
+    }
+    if thickness <= 0.0 {
+        return Err(invalid(format!(
+            "blade_thickness must be > 0, got {thickness}"
+        )));
+    }
+    // Blade must fit inside one pitch at the eye (circumferential space).
+    let pitch_at_eye = 2.0 * std::f64::consts::PI * ri / blades as f64;
+    if thickness >= pitch_at_eye {
+        return Err(invalid(format!(
+            "blade_thickness {thickness} does not fit the blade pitch              {pitch_at_eye:.3} at the eye radius for {blades} blades"
+        )));
+    }
+    if !(10.0..=90.0).contains(&beta2) {
+        return Err(invalid(format!(
+            "blade_outlet_angle_deg must be in [10, 90] (90 = radial,              30-45 = backward-curved), got {beta2}"
+        )));
+    }
+    Ok(())
 }
 
 /// Default output path for a generated mesh.
@@ -460,20 +541,81 @@ def impeller():
     r_tip = float(param("blade_tip_radius", 0.80))
     r_int = float(param("rotor_radius", 0.85))
     size = float(param("surface_size", 0.03))
+    # Blade outlet angle beta2 [deg] from the tangential direction
+    # (Phase 8): 90 = radial straight blade (Phase 5), 30-45 =
+    # backward-curved (default 40; backward_curved=false forces 90
+    # unless an explicit angle is given). A longer vaneless diffuser
+    # is obtained with outer_radius in [1.5, 1.8].
+    beta2 = P.get("blade_outlet_angle_deg")
+    if beta2 is None:
+        beta2 = 90.0 if P.get("backward_curved") is False else 40.0
+    beta2 = float(beta2)
     if not (0.0 < ri < r_tip < r_int < ro) or blades < 1 or thickness <= 0.0:
         fail("mesh_generation_failed",
              "impeller needs 0 < inner_radius < blade_tip_radius < "
              "rotor_radius < outer_radius, blades >= 1, blade_thickness > 0")
+    if not (10.0 <= beta2 <= 90.0):
+        fail("mesh_generation_failed",
+             "impeller blade_outlet_angle_deg must be in [10, 90], "
+             "got %s" % beta2)
+    if thickness >= 2.0 * math.pi * ri / blades:
+        fail("mesh_generation_failed",
+             "impeller blade_thickness does not fit the blade pitch "
+             "at the eye radius")
     gmsh.model.add("impeller")
     occ = gmsh.model.occ
     rotor_disk = occ.addDisk(0, 0, 0, r_int, r_int)
     hub = occ.addDisk(0, 0, 0, ri, ri)
+
+    def blade_surface(rotation):
+        # Thickened camber line, log-spiral family: the local blade
+        # angle beta(r) (from tangential) blends from a near-radial
+        # inlet angle beta1 = max(75, beta2) to beta2 at the tip, with
+        # r*dtheta/dr = -cot(beta) (backward lean, theta decreasing
+        # outwards). beta2 = 90 gives beta == 90 everywhere: the
+        # Phase 5 radial straight blade.
+        beta1 = max(75.0, beta2)
+        n = 25
+        r_start = ri - 0.02
+        radii = [r_start + (r_tip - r_start) * k / (n - 1) for k in range(n)]
+        thetas = [0.0]
+        for k in range(1, n):
+            r_mid = 0.5 * (radii[k - 1] + radii[k])
+            frac = min(1.0, max(0.0, math.log(max(r_mid, ri) / ri)
+                                / math.log(r_tip / ri)))
+            beta = math.radians(beta1 + (beta2 - beta1) * frac)
+            dtheta = -math.log(radii[k] / radii[k - 1]) / math.tan(beta)
+            thetas.append(thetas[-1] + dtheta)
+        camber = [(r * math.cos(th), r * math.sin(th))
+                  for r, th in zip(radii, thetas)]
+        side_a, side_b = [], []
+        for k in range(n):
+            k0, k1 = max(k - 1, 0), min(k + 1, n - 1)
+            tx = camber[k1][0] - camber[k0][0]
+            ty = camber[k1][1] - camber[k0][1]
+            norm = math.hypot(tx, ty)
+            nx, ny = -ty / norm, tx / norm
+            half = thickness / 2.0
+            side_a.append((camber[k][0] + half * nx,
+                           camber[k][1] + half * ny))
+            side_b.append((camber[k][0] - half * nx,
+                           camber[k][1] - half * ny))
+        outline = side_a + side_b[::-1]
+        cos_r, sin_r = math.cos(rotation), math.sin(rotation)
+        point_tags = [
+            occ.addPoint(x * cos_r - y * sin_r, x * sin_r + y * cos_r, 0)
+            for x, y in outline
+        ]
+        line_tags = [
+            occ.addLine(point_tags[k], point_tags[(k + 1) % len(point_tags)])
+            for k in range(len(point_tags))
+        ]
+        wire = occ.addWire(line_tags, checkClosed=True)
+        return occ.addPlaneSurface([wire])
+
     blade_surfaces = []
     for i in range(blades):
-        blade = occ.addRectangle(
-            ri - 0.02, -thickness / 2.0, 0, r_tip - (ri - 0.02), thickness
-        )
-        occ.rotate([(2, blade)], 0, 0, 0, 0, 0, 1, i * 2.0 * math.pi / blades)
+        blade = blade_surface(i * 2.0 * math.pi / blades)
         blade_surfaces.append((2, blade))
     rotor, _ = occ.cut([(2, rotor_disk)], [(2, hub)] + blade_surfaces)
     stator_disk = occ.addDisk(0, 0, 0, ro, ro)
@@ -582,6 +724,63 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("libglu1-mesa"), "{text}");
         assert!(text.contains("libGLU.so.1"), "{text}");
+    }
+
+    #[test]
+    fn impeller_angle_defaults_and_validation() {
+        // Phase 8 default: backward-curved 40 deg; explicit 90 and
+        // backward_curved=false both give the radial Phase 5 blade.
+        assert_eq!(
+            effective_blade_outlet_angle_deg(&MeshParameters::default()),
+            40.0
+        );
+        let radial = MeshParameters {
+            backward_curved: Some(false),
+            ..MeshParameters::default()
+        };
+        assert_eq!(effective_blade_outlet_angle_deg(&radial), 90.0);
+        let explicit = MeshParameters {
+            blade_outlet_angle_deg: Some(90.0),
+            backward_curved: Some(true),
+            ..MeshParameters::default()
+        };
+        assert_eq!(effective_blade_outlet_angle_deg(&explicit), 90.0);
+        // Valid backward-curved + long diffuser combination.
+        let good = MeshParameters {
+            blades: Some(6),
+            blade_outlet_angle_deg: Some(35.0),
+            outer_radius: Some(1.6),
+            ..MeshParameters::default()
+        };
+        assert!(validate_impeller_parameters(&good).is_ok());
+        // Illegal angle / radii ordering / thickness vs pitch.
+        for bad in [
+            MeshParameters {
+                blade_outlet_angle_deg: Some(5.0),
+                ..MeshParameters::default()
+            },
+            MeshParameters {
+                blade_outlet_angle_deg: Some(120.0),
+                ..MeshParameters::default()
+            },
+            MeshParameters {
+                outer_radius: Some(0.8),
+                ..MeshParameters::default()
+            },
+            MeshParameters {
+                blades: Some(24),
+                blade_thickness: Some(0.2),
+                ..MeshParameters::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    validate_impeller_parameters(&bad),
+                    Err(McpError::InvalidConfig(_))
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

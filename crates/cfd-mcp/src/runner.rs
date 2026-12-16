@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use cfd_core::simple::{solve_steady, SteadyConfig};
 use cfd_core::transient::{solve_transient, SnapshotCallback, TransientConfig};
-use cfd_core::{CaseDefinition, SolveControl, SolverKind};
+use cfd_core::{CaseDefinition, InitialField, SolveControl, SolverKind};
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::{Peer, RoleServer};
 use serde_json::Value;
@@ -104,6 +104,19 @@ pub fn solve_case_blocking(
     mesh_path: &std::path::Path,
     work_dir: Option<&std::path::Path>,
     control: &SolveControl,
+) -> McpResult<CaseResultData> {
+    solve_case_blocking_with_initial(definition, mesh_path, work_dir, control, None)
+}
+
+/// [`solve_case_blocking`] with an optional warm-start initial field
+/// (Phase 8 sweep continuation on the same mesh; steady cases only,
+/// ignored for transient cases).
+pub fn solve_case_blocking_with_initial(
+    definition: &CaseDefinition,
+    mesh_path: &std::path::Path,
+    work_dir: Option<&std::path::Path>,
+    control: &SolveControl,
+    initial_field: Option<InitialField>,
 ) -> McpResult<CaseResultData> {
     let import = cfd_io::read_gmsh_msh(mesh_path, definition)?;
     if definition.solver == SolverKind::Transient {
@@ -190,6 +203,7 @@ pub fn solve_case_blocking(
     }
     config.attach_inlet_profiles(&import.mesh, definition);
     config.attach_mrf(&import.mesh, definition)?;
+    config.initial_field = initial_field;
     let started = Instant::now();
     let result = solve_steady(&import.mesh, &config, control)?;
     Ok(CaseResultData {
@@ -211,6 +225,26 @@ pub fn start_case(
     timeout_seconds: u64,
     peer: Option<Peer<RoleServer>>,
     progress_token: Option<ProgressToken>,
+) -> McpResult<Value> {
+    start_case_with_initial(
+        manager,
+        case_id,
+        timeout_seconds,
+        peer,
+        progress_token,
+        None,
+    )
+}
+
+/// [`start_case`] with a warm-start initial field (Phase 8 sweep
+/// continuation; the field must match the case mesh cell count).
+pub fn start_case_with_initial(
+    manager: SharedCaseManager,
+    case_id: &str,
+    timeout_seconds: u64,
+    peer: Option<Peer<RoleServer>>,
+    progress_token: Option<ProgressToken>,
+    initial_field: Option<InitialField>,
 ) -> McpResult<Value> {
     if timeout_seconds == 0 {
         return Err(McpError::InvalidConfig(
@@ -298,11 +332,12 @@ pub fn start_case(
         let solve_mesh_path = mesh_path;
         let solve_work_dir = work_dir.clone();
         let outcome = run_blocking(control.clone(), timeout_seconds, move |control| {
-            solve_case_blocking(
+            solve_case_blocking_with_initial(
                 &solve_definition,
                 &solve_mesh_path,
                 Some(&solve_work_dir),
                 control,
+                initial_field,
             )
         })
         .await;

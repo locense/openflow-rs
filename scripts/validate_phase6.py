@@ -154,8 +154,8 @@ def main() -> int:
               f"server version {info['serverInfo']['version']}")
         tools = client.request("tools/list", {})["result"]["tools"]
         names = sorted(t["name"] for t in tools)
-        check(len(names) == 14 and "compare_cases" in names,
-              f"tools/list has 14 tools incl compare_cases: {names}")
+        check(len(names) >= 14 and "compare_cases" in names,
+              f"tools/list has >=14 tools incl compare_cases: {names}")
         results["steps"]["tools"] = names
         results["steps"]["server_info"] = info["serverInfo"]
 

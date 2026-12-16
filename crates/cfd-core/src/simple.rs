@@ -35,6 +35,18 @@ use crate::solve_control::{SolveControl, SolveProgress};
 /// Spatially varying inlet velocity profile `u(x)`.
 pub type InletProfile = Arc<dyn Fn([f64; 2]) -> [f64; 2] + Send + Sync>;
 
+/// Warm-start initial field for the steady solver (Phase 8): full
+/// cell-centred u/v/p from a previous solve on the same mesh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InitialField {
+    /// Cell-centred x-velocity.
+    pub u: Vec<f64>,
+    /// Cell-centred y-velocity.
+    pub v: Vec<f64>,
+    /// Cell-centred pressure.
+    pub p: Vec<f64>,
+}
+
 /// Configuration of the steady SIMPLE solver.
 #[derive(Clone)]
 pub struct SteadyConfig {
@@ -73,6 +85,18 @@ pub struct SteadyConfig {
     pub inlet_profiles: Vec<Option<InletProfile>>,
     /// Initial velocity field value.
     pub initial_velocity: [f64; 2],
+    /// Optional warm-start initial field (Phase 8 continuation, e.g.
+    /// the previous operating point of a parameter sweep on the same
+    /// mesh). Overrides `initial_velocity` and the zero pressure.
+    pub initial_field: Option<InitialField>,
+    /// Pseudo-transient continuation (Phase 8, steady only): local
+    /// time stepping with this target cell CFL adds
+    /// `rho*V/dt_local` to the momentum diagonal (and the matching
+    /// explicit source), damping SIMPLE limit cycles in separated
+    /// diffuser/impeller flows. The reported residual remains the
+    /// true steady residual and the term vanishes at convergence.
+    /// `None` (default) is the classic steady SIMPLE iteration.
+    pub pseudo_transient_cfl: Option<f64>,
     /// Optional MRF rotating zone (Phase 5, absolute-velocity
     /// formulation). Resolve with [`SteadyConfig::attach_mrf`].
     pub mrf: Option<MrfConfig>,
@@ -100,6 +124,8 @@ impl Default for SteadyConfig {
             inlet_profile: None,
             inlet_profiles: Vec::new(),
             initial_velocity: [0.0, 0.0],
+            initial_field: None,
+            pseudo_transient_cfl: None,
             mrf: None,
             num_threads: 0,
         }
@@ -122,6 +148,9 @@ impl SteadyConfig {
             residual_tolerance: case.residual_tolerance,
             reference_velocity,
             num_threads: case.num_threads.unwrap_or(0),
+            pseudo_transient_cfl: case.pseudo_transient_cfl,
+            momentum_inner_tolerance: case.momentum_inner_tolerance.unwrap_or(1.0e-4),
+            non_orthogonal_correctors: case.non_orthogonal_correctors.unwrap_or(1),
             ..Self::default()
         }
     }
@@ -181,6 +210,13 @@ impl SteadyConfig {
             if !(value > 0.0 && value <= 1.0) {
                 return Err(CoreError::Numerical(format!(
                     "steady config: {name} must be in (0, 1], got {value}"
+                )));
+            }
+        }
+        if let Some(cfl) = self.pseudo_transient_cfl {
+            if !(cfl.is_finite() && cfl > 0.0) {
+                return Err(CoreError::Numerical(format!(
+                    "steady config: pseudo_transient_cfl must be finite and > 0, got {cfl}"
                 )));
             }
         }
@@ -290,6 +326,8 @@ pub(crate) struct Workspace {
     pub(crate) bnd_p: Vec<f64>,
     pub(crate) bnd_pcorr: Vec<f64>,
     pub(crate) d_cell: Vec<f64>,
+    /// Per-cell pseudo-transient diagonal coefficient (Phase 8).
+    pub(crate) pseudo_diag: Vec<f64>,
     pub(crate) imbalance: Vec<f64>,
     pub(crate) p_corr: Vec<f64>,
     pub(crate) tmp: Vec<f64>,
@@ -358,6 +396,7 @@ impl Workspace {
             bnd_p: vec![0.0; nf],
             bnd_pcorr: vec![0.0; nf],
             d_cell: vec![0.0; n],
+            pseudo_diag: vec![0.0; n],
             imbalance: vec![0.0; n],
             p_corr: vec![0.0; n],
             tmp: vec![0.0; n],
@@ -1005,9 +1044,35 @@ fn solve_steady_inner(
 ) -> CoreResult<SteadyResult> {
     let n = mesh.n_cells();
     let mut ws = Workspace::new(mesh, par)?;
-    let mut u = vec![config.initial_velocity[0]; n];
-    let mut v = vec![config.initial_velocity[1]; n];
-    let mut p = vec![0.0; n];
+    let (mut u, mut v, mut p) = match &config.initial_field {
+        Some(field) => {
+            if field.u.len() != n || field.v.len() != n || field.p.len() != n {
+                return Err(CoreError::Numerical(format!(
+                    "steady config: initial_field lengths ({}, {}, {}) do not                      match mesh cell count {n}",
+                    field.u.len(),
+                    field.v.len(),
+                    field.p.len()
+                )));
+            }
+            if field
+                .u
+                .iter()
+                .chain(field.v.iter())
+                .chain(field.p.iter())
+                .any(|value| !value.is_finite())
+            {
+                return Err(CoreError::Numerical(
+                    "steady config: initial_field contains non-finite values".to_owned(),
+                ));
+            }
+            (field.u.clone(), field.v.clone(), field.p.clone())
+        }
+        None => (
+            vec![config.initial_velocity[0]; n],
+            vec![config.initial_velocity[1]; n],
+            vec![0.0; n],
+        ),
+    };
     let mut face_flux = vec![0.0; mesh.n_faces()];
     // Initial fluxes from the initial velocity (boundary-exact).
     for (fi, face) in mesh.faces().iter().enumerate() {
@@ -1130,6 +1195,33 @@ fn solve_steady_inner(
         }
         if iteration == config.max_iterations {
             break;
+        }
+
+        // --- Pseudo-transient continuation (Phase 8, optional) ---
+        // Local time stepping: coeff_i = sum_f |F_f| / CFL adds
+        // rho*V/dt_local to the momentum diagonal with the matching
+        // explicit source coeff_i * u_old. Applied after the true
+        // steady residual above, so convergence reporting is exact
+        // and the term vanishes at a steady solution.
+        if let Some(cfl) = config.pseudo_transient_cfl {
+            for value in ws.pseudo_diag.iter_mut() {
+                *value = 0.0;
+            }
+            for (fi, face) in mesh.faces().iter().enumerate() {
+                let flux = face_flux[fi].abs();
+                ws.pseudo_diag[face.owner] += flux;
+                if let Some(nb) = face.neighbour {
+                    ws.pseudo_diag[nb] += flux;
+                }
+            }
+            for i in 0..n {
+                let coeff = ws.pseudo_diag[i] / cfl;
+                ws.pseudo_diag[i] = coeff;
+                let diag_pos = ws.mom_matrix.diag_pos(i);
+                ws.mom_matrix.add_at(diag_pos, coeff);
+                ws.rhs_u[i] += coeff * u[i];
+                ws.rhs_v[i] += coeff * v[i];
+            }
         }
 
         // --- Momentum solves with under-relaxation ---
@@ -1334,6 +1426,94 @@ mod tests {
         assert_eq!(result.backflow.backflow_faces, 0);
         let mb = crate::postprocess::mass_balance(&mesh, &result.face_flux);
         assert!(mb.relative_imbalance < 1.0e-6, "{mb:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn warm_start_restart_converges_immediately_and_validates_length() -> CoreResult<()> {
+        let mesh = cavity_mesh(16, 16)?;
+        let config = SteadyConfig {
+            viscosity: 0.01,
+            max_iterations: 3000,
+            residual_tolerance: 1.0e-6,
+            ..SteadyConfig::default()
+        };
+        let cold = solve_steady(&mesh, &config, &SolveControl::new())?;
+        assert!(cold.converged);
+        // Restarting from the converged field (Phase 8 continuation)
+        // must stay converged in a handful of iterations.
+        let warm_config = SteadyConfig {
+            initial_field: Some(InitialField {
+                u: cold.u.clone(),
+                v: cold.v.clone(),
+                p: cold.p.clone(),
+            }),
+            ..config.clone()
+        };
+        let warm = solve_steady(&mesh, &warm_config, &SolveControl::new())?;
+        assert!(warm.converged, "{:?}", warm.final_residuals());
+        assert!(
+            warm.iterations < cold.iterations / 4,
+            "warm {} vs cold {} iterations",
+            warm.iterations,
+            cold.iterations
+        );
+        // A field from another mesh is a structured error.
+        let bad_config = SteadyConfig {
+            initial_field: Some(InitialField {
+                u: vec![0.0; 3],
+                v: vec![0.0; 3],
+                p: vec![0.0; 3],
+            }),
+            ..config
+        };
+        assert!(solve_steady(&mesh, &bad_config, &SolveControl::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pseudo_transient_converges_to_same_steady_solution() -> CoreResult<()> {
+        let mesh = cavity_mesh(16, 16)?;
+        let base = SteadyConfig {
+            viscosity: 0.01,
+            max_iterations: 3000,
+            residual_tolerance: 1.0e-6,
+            ..SteadyConfig::default()
+        };
+        let classic = solve_steady(&mesh, &base, &SolveControl::new())?;
+        let pseudo = solve_steady(
+            &mesh,
+            &SteadyConfig {
+                pseudo_transient_cfl: Some(2.0),
+                ..base.clone()
+            },
+            &SolveControl::new(),
+        )?;
+        assert!(classic.converged && pseudo.converged);
+        // Same steady solution up to the Rhie-Chow d_cell dependence
+        // on the (vanishing at convergence) pseudo-transient diagonal:
+        // mean difference is tiny, the max sits at the lid-corner
+        // singularity.
+        let (max_diff, mean_diff) = classic
+            .u
+            .iter()
+            .zip(pseudo.u.iter())
+            .fold((0.0_f64, 0.0_f64), |(mx, sum), (a, b)| {
+                (mx.max((a - b).abs()), sum + (a - b).abs())
+            });
+        let mean_diff = mean_diff / classic.u.len() as f64;
+        assert!(mean_diff < 1.0e-3, "mean u diff {mean_diff}");
+        assert!(max_diff < 0.02, "max u diff {max_diff}");
+        // Illegal CFL is a structured error.
+        assert!(solve_steady(
+            &mesh,
+            &SteadyConfig {
+                pseudo_transient_cfl: Some(0.0),
+                ..base
+            },
+            &SolveControl::new()
+        )
+        .is_err());
         Ok(())
     }
 

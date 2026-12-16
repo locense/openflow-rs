@@ -323,6 +323,8 @@ impl TransientConfig {
             inlet_profile: self.inlet_profile.clone(),
             inlet_profiles: self.inlet_profiles.clone(),
             initial_velocity: self.initial_velocity,
+            initial_field: None,
+            pseudo_transient_cfl: None,
             mrf: self.mrf.clone(),
             num_threads: self.num_threads,
         }

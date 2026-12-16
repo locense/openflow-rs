@@ -676,7 +676,11 @@ pub fn strouhal_from_cl_history(
 /// case (no result yet, steady case has no Strouhal number, non-MRF
 /// case has no pump efficiency, ...) are JSON `null`, never fabricated;
 /// `notes` states the convention used for each derived quantity.
-fn compare_row(record: &CaseRecord, force_patch: Option<&str>, multiplier: f64) -> Value {
+pub(crate) fn compare_row(
+    record: &CaseRecord,
+    force_patch: Option<&str>,
+    multiplier: f64,
+) -> Value {
     let definition = &record.definition;
     let mut row = json!({
         "case_id": record.id,

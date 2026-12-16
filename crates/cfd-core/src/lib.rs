@@ -42,7 +42,7 @@ pub use linalg::{AmgPreconditioner, PreconditionerKind, AMG_AUTO_THRESHOLD};
 pub use mesh::{BoundaryCondition, CellZone, Patch, UnstructuredMesh};
 pub use mrf::MrfConfig;
 pub use parallel::{resolve_threads, ParallelContext, PARALLEL_THRESHOLD};
-pub use simple::{solve_steady, SteadyConfig, SteadyResult};
+pub use simple::{solve_steady, InitialField, SteadyConfig, SteadyResult};
 pub use solve_control::{ProgressCallback, SolveControl, SolveProgress};
 pub use structured::{solve_structured_cavity, StructuredCavityConfig, StructuredCavityResult};
 pub use transient::{

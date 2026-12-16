@@ -1,11 +1,13 @@
 # openflow-rs
 
 开源 2D 有限体积法（FVM）流体仿真软件：**纯 Rust 数值内核 + Fluent 级工程验证 +
-SolidCraft 式 AI 闭环 MCP 控制架构**。**当前版本 v0.8.0**（Phase 0–5 于 v0.7.0 收官：
+SolidCraft 式 AI 闭环 MCP 控制架构**。**当前版本 v0.8.5**（Phase 0–5 于 v0.7.0 收官：
 稳态/瞬态求解器、卡门涡街动画、旋转机械 MRF 离心叶轮与完整 MCP 工具链；
 Phase 6 补齐开源展示、多算例对比、二进制网格与多入口剖面；
 Phase 7 求解器性能与时间积分升级：rayon 多核并行、平滑聚合 AMG 预条件器、
-自适应时间步 + 严格变步长 BDF2）。
+自适应时间步 + 严格变步长 BDF2；
+Phase 8 离心叶轮工程化：后弯叶片 + 加长无叶扩压段、
+`run_parameter_sweep` 参数扫描与 Q-H-η 性能曲线自动出图）。
 
 ![卡门涡街涡量动画（圆柱 Re=100，St=0.1648，平均 Cd=1.355，Cl 幅值 0.330）](figures/phase4_karman.gif)
 
@@ -16,6 +18,12 @@ St=0.1648、平均 Cd=1.355、Cl 幅值 0.330，出口回流 0。*
 
 *离心叶轮 MRF（Phase 5）：6 叶片径向直叶片，Re_ω=128，
 Δp_total=2.078、Q=0.505、Tz=1.024、水力效率 η=0.512。*
+
+![后弯叶轮 Q-H-eta 性能曲线（BEP Q=0.804，eta=0.620）](figures/phase8_performance_curve.png)
+
+*泵性能曲线（Phase 8）：后弯 6 叶片（β2=40°）+ 加长无叶扩压段，
+7 个流量点 sweep，Δp_total(Q) 单调下降、η(Q) 先升后降，
+BEP 在 Q=0.804、η=0.620、Δp_total=1.840，全工况出口回流 0。*
 
 ![圆柱绕流（Re=20/40，Cd 与尾迹长达标）](figures/phase2_cylinder.png)
 
@@ -31,11 +39,18 @@ Re=40 时 Cd=1.560、Lw/D=2.307。*
   每步力时程、`.pvd` + 快照序列、涡量 GIF；Couette 时间阶 0.993/2.016，卡门涡街 St 达标。
 - **旋转机械 MRF**：多区域 cell_zones、绝对速度公式（相对通量 + 仅科氏源项）、
   非圆叶片真实扫掠通量、wall_torque 含 −μω 曲率修正；Taylor-Couette 双区扭矩误差 0.046%。
-- **AI 闭环 MCP**：14 个工具（网格生成/检查、多算例状态机、异步求解+进度+取消、
-  力/扭矩查询、采样、导出、无头出图、多算例横向对比 `compare_cases`），
+- **AI 闭环 MCP**：15 个工具（网格生成/检查、多算例状态机、异步求解+进度+取消、
+  力/扭矩查询、采样、导出、无头出图、多算例横向对比 `compare_cases`、
+  参数扫描 `run_parameter_sweep` + Q-H-η 性能曲线出图），
   stdout 纯 JSON-RPC；Gmsh 划网格与 matplotlib 出图统一 Python 子进程。
 - **基础 IO**：Gmsh `.msh` 4.1 ASCII + **二进制**解析（同等校验）、多入口各自独立
   速度/剖面（均匀/抛物线/径向）、VTK/VTU/PVD 导出、`case.toml`/JSON 声明式配置。
+- **叶轮工程化（Phase 8）**：后弯对数螺旋叶片（`blade_outlet_angle_deg` β2，
+  默认 40°，β 自眼圈近径向渐变至 β2；β2=90° 精确退化为 Phase 5 径向直叶片）、
+  加长无叶扩压段（`outer_radius` 可设 1.5–1.8）、几何参数结构化校验；
+  `run_parameter_sweep` 扫入口径向速度/ω/叶片数/β2（失败点不中断整批、
+  进度通知、取消语义、固定网格最近工况 warm-start 延拓）；
+  `render_case_result kind="performance_curve"` 双轴 Q-H-η 曲线标注 BEP。
 - **性能（Phase 7）**：rayon 多核并行（SpMV/LSQ 梯度/限制器/Rhie-Chow/归约，粗分块
   避免 fork/join 开销，小网格自动串行）、平滑聚合 AMG 压力预条件器
   （`pressure_preconditioner = "auto"|"ic0"|"amg"|"jacobi"`，默认 auto：
@@ -63,6 +78,16 @@ start_simulation   {"case_id": "case-0002", "timeout_seconds": 900}
 // 4) 横向对比 + 出图
 compare_cases      {"case_ids": ["case-0001", "case-0002"], "symmetry_multiplier": 2.0}
 render_case_result {"case_id": "case-0001", "kind": "vorticity"}
+// 5) 叶轮性能曲线：后弯叶片网格 -> 流量 sweep -> Q-H-eta 出图（Phase 8）
+generate_mesh      {"template": "impeller",
+                    "parameters": {"blades": 6, "blade_outlet_angle_deg": 40,
+                                   "backward_curved": true, "outer_radius": 1.3,
+                                   "surface_size": 0.035}}
+run_parameter_sweep {"parameter": "inlet_radial_velocity",
+                     "values": [0.25, 0.40, 0.55, 0.70, 0.90, 0.15, 0.08],
+                     "mesh_id": "mesh-0002", "case": {"name": "impeller-bc40", ...}}
+render_case_result {"kind": "performance_curve",
+                    "case_ids": ["case-0003", "...", "case-0009"]}
 ```
 
 `compare_cases` 返回每算例的网格规模、收敛/迭代/耗时、Cd/Cl（瞬态另含 St）、
@@ -108,21 +133,25 @@ cargo run --release -p cfd-cli -- solve validation/phase4/karman_re100.toml \
 .venv/bin/python scripts/validate_phase5.py   # Phase 5 MRF 验收（Couette 双区扭矩 + 4/6 叶片叶轮 + MCP E2E，约 80 s 不含构建）
 .venv/bin/python scripts/validate_phase6.py   # Phase 6 验收（二进制 .msh 一致性 + compare_cases + 双入口 E2E）
 .venv/bin/python scripts/validate_phase7.py   # Phase 7 验收（性能矩阵 + 变步 Couette + 自适应 dt，约数分钟）
+.venv/bin/python scripts/validate_phase8.py   # Phase 8 验收（后弯叶轮 7 点 sweep + Q-H-eta + 径向回归，约 80 s 不含构建）
 ```
 
 MCP 服务端配置（环境变量）：`OPENFLOW_CASES_DIR`（算例根目录，默认
 `./cases`，每算例独立子目录落盘 `case.toml`/`summary.json`/`result.vtu`）、
 `OPENFLOW_PYTHON`（Gmsh/matplotlib 解释器，默认本地 `.venv/bin/python`
 → `python3`）。在 MCP 客户端中将命令指向 `target/release/cfd-mcp`
-（工作目录设为仓库根）即可。工具清单（14 个）：`generate_mesh`
+（工作目录设为仓库根）即可。工具清单（15 个）：`generate_mesh`
 （channel/backward_step/cylinder/impeller/custom_geo）、`inspect_mesh`、
 `create_or_update_case`、`start_simulation`（异步 + `timeout_seconds` +
 取消 + `notifications/progress`）、`get_case_status`、`cancel_simulation`、
 `list_cases`、`query_wall_forces`（瞬态含力时程）、`query_wall_torque`、`sample_line`、
 `get_centerline_profile`、`export_case_result`（VTU/VTK/PVD 快照序列）、
 `render_case_result`（velocity/pressure/streamlines/residuals/centerline/
-vorticity/force_history/animation GIF，支持 `xlim`/`ylim`）、
-`compare_cases`（多算例横向对比表，Phase 6）。
+vorticity/force_history/animation GIF，支持 `xlim`/`ylim`；
+`performance_curve` 双轴 Q-H-η 曲线，Phase 8）、
+`compare_cases`（多算例横向对比表，Phase 6）、
+`run_parameter_sweep`（参数扫描：入口径向速度/ω/叶片数/β2，
+失败点结构化标注不中断整批，Phase 8）。
 
 Python 环境（Gmsh + Matplotlib）：
 
@@ -147,6 +176,7 @@ python3 -m venv .venv
 | 5 | 旋转机械 MRF 与 2D 离心叶轮（多区域 CellZone、绝对速度 MRF、叶片扫掠通量、wall_torque） | Taylor-Couette 扭矩误差 <2.5%；叶轮 `0<η<1`；MCP E2E | v0.7.0 |
 | 6 | 开源展示与基础补全（README 成果图、`compare_cases`、二进制 `.msh`、多入口独立剖面） | 二进制/ASCII 解析一致；compare_cases E2E；双入口流量比实测 | v0.7.1 |
 | 7 | 求解器性能与时间积分升级（rayon 并行、平滑聚合 AMG、自适应 dt + 变步长 BDF2） | 三规模性能矩阵大网格综合提速 ≥2.5×；变步 Couette 二阶；Karman 零回归 | v0.8.0 |
+| 8 | 离心叶轮工程化（后弯叶片 β2、加长无叶扩压段、`run_parameter_sweep`、Q-H-η 性能曲线） | ≥5 流量点残差/质量 <1e-6、设计点出口回流 <10%、Δp(Q) 下降、η(Q) 内峰 BEP；径向直叶片回归 | v0.8.5 |
 
 ## 当前状态
 
@@ -518,14 +548,93 @@ server version 0.7.0。
 工程门禁：fmt/clippy `-D warnings`/test 全绿（100 个测试，基线 90 + 新增 10）；
 Phase 6 E2E 回归全过（Cd/η/双入口比值与 v0.7.1 一致，stdout 302 行纯 JSON-RPC）。
 
-## 已知限制（v0.8.0）
+**Phase 8 已验收（`v0.8.5`，2026-12-16）**：离心叶轮工程化与自动 Q-H-η 性能曲线：
+
+- **后弯叶片模板**（`generate_mesh impeller`）：对数螺旋族厚叶片，局部叶片角
+  β(r)（自切向计量）从眼圈 β1=max(75°,β2) 渐变到叶尖出口角
+  `blade_outlet_angle_deg` β2，`r·dθ/dr=-cotβ`（后弯）；**默认 β2=40°**
+  （离心泵后弯叶片常用 20–50° 区间中段，兼顾压头与效率曲线平坦度）；
+  β2=90° 时 β≡90° 精确退化为 Phase 5 径向直叶片，
+  `backward_curved=false` 等价 β2=90°，旧参数/旧算例向后兼容。
+  加长无叶扩压段：`outer_radius` 可设 1.5–1.8（模板能力，见下方实测说明）；
+  rotor/stator 双区、叶片旋转壁、眼圈入口/外缘出口保持不变。
+  几何校验结构化报错：半径序 `0<ri<r_tip<r_int<ro`、β2∈[10°,90°]、
+  叶片数 [1,64]、厚度须小于眼圈节距等，Rust 侧与 Gmsh 脚本双重校验。
+- **`run_parameter_sweep`**（MCP 工具 14→15）：基础算例模板 + 参数列表，
+  支持 `inlet_radial_velocity`/`omega`（固定网格）与
+  `blades`/`blade_outlet_angle_deg`（逐点重生成网格）；按给定顺序逐点
+  创建并求解多 case_id，返回完整工况表（case_id、参数、状态、Q、
+  Δp_total、Tz、P、η、残差、质量不平衡、出口回流占比、耗时）与 BEP；
+  失败点结构化标注（`state="failed"` + error）不中断整批；
+  每点完成推送 `notifications/progress`；`cancel_simulation` 取消当前点后
+  其余点标记 `cancelled` 不再求解。固定网格 sweep 采用最近已完成工况
+  warm-start 延拓（`warm_start`/`warm_start_from` 逐行报告，核心
+  `InitialField` 通路；几何 sweep 恒冷启动）。
+- **`performance_curve` 出图**（`render_case_result` 新增 kind）：
+  双轴泵特性曲线 Δp_total(Q)、P(Q)（左轴）与 η(Q)（右轴），
+  BEP 星标 + 竖线 + 注记；数据来自 sweep/compare 真实结果，
+  缺泵指标的算例结构化报错不静默跳过。
+- **求解器小项**：稳态伪瞬态延拓 `pseudo_transient_cfl`（局部时间步进，
+  默认关、报告残差仍为真实稳态残差）、`momentum_inner_tolerance` /
+  `non_orthogonal_correctors` 算例层可调（默认不变）。
+
+量化验收（`scripts/validate_phase8.py` 真实 stdio JSON-RPC E2E，明细见
+[`validation/phase8.json`](validation/phase8.json)，图
+`figures/phase8_performance_curve.png`）：后弯 6 叶片 β2=40°、
+ri=0.35、r_tip=0.80、r_int=0.85、**outer_radius=1.3**
+（=1.625·r_tip，扩压段长 tip→出口 0.20→0.50，为 Phase 5 的 2.5 倍）、
+surface_size=0.035、8,149 单元（rotor 4,321 / stator 3,828）、
+ρ=1、μ=0.01、ω=2、Re_ω=128。执行顺序设计点优先向外延拓
+（u_r=0.25→0.40→0.55→0.70→0.90→0.15→0.08），下表按流量低→高：
+
+| u_r | Q | Δp_total | Tz | P | η | 迭代 | 残差 | 质量不平衡 | 出口回流 |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.08 | 0.1609 | 2.4180 | 0.5682 | 1.1365 | 0.3423 | 1039 | 9.98e-07 | 1.7e-10 | 0.000 |
+| 0.15 | 0.3016 | 2.2378 | 0.7152 | 1.4304 | 0.4719 | 685 | 9.98e-07 | 1.8e-10 | 0.000 |
+| 0.25 | 0.5027 | 2.0742 | 0.9174 | 1.8348 | 0.5684 | 2209 | 9.92e-07 | 2.8e-11 | 0.000 |
+| 0.40 | 0.8044 | 1.8404 | 1.1938 | 2.3876 | 0.6200 | 426 | 9.97e-07 | 1.3e-10 | 0.000 |
+| 0.55 | 1.1060 | 1.5413 | 1.4053 | 2.8106 | 0.6065 | 457 | 9.93e-07 | 1.8e-10 | 0.000 |
+| 0.70 | 1.4077 | 1.1542 | 1.5075 | 3.0150 | 0.5389 | 527 | 9.92e-07 | 1.5e-10 | 0.000 |
+| 0.90 | 1.8099 | 0.6581 | 1.5153 | 3.0305 | 0.3930 | 555 | 9.95e-07 | 1.2e-10 | 0.000 |
+
+- 全工况残差 <1e-6、质量相对不平衡 ≤1.9e-10、**出口回流全工况为 0**
+  （设计点 u_r=0.25：Phase 5 径向直叶片+短扩压段 30% → **0%**）。
+- Δp_total(Q) 单调下降 2.418→0.658；η(Q) 先升后降，
+  **BEP：Q=0.804、η=0.620、Δp_total=1.840**（u_r=0.40，内峰清晰）。
+- 设计点对比：后弯+加长扩压 η=0.568 vs Phase 5 径向 η=0.512
+  （同网格密度径向回归实测 η=0.518、回流 0.292，见下）。
+- **长扩压段实测说明（如实）**：模板支持 `outer_radius` 1.5–1.8；
+  设计点实测 outer=1.55/1.6/1.7 时回流同为 0、η≈0.556–0.561，
+  但稳态 SIMPLE 残差在 ~3–8e-5 平台振荡（扩压段尾迹混合极限环；
+  限制器/内迭代容差/预条件器/松弛因子/伪瞬态均已实测不能消除，
+  指标本身稳定）。验收 sweep 因此采用 outer=1.3（每点严格收敛
+  <1e-6）；更长扩压段的严格稳态收敛留待后续（瞬态时均或
+  扩压段网格分级）。简易蜗壳原型亦已实测（收敛快、回流 0，
+  但本 2D 口径下 η 仅 ~0.11–0.12，未采用）。
+- 失败点语义 E2E：blades sweep [6.5, 6] → 状态 [failed, completed]，
+  失败点带结构化 error、有效点正常求解；sweep 进度通知 7 条；
+  compare_cases 与 sweep 表 η 逐点一致；stdout 逐行合法 JSON-RPC。
+- Phase 5 径向回归（β2=90°、outer=1.0、u_r=0.25、5,644 单元）：
+  η=0.518、Δp_total=2.065、回流 0.292、残差 <1e-6，
+  与 Phase 5（η=0.512、回流 0.30，网格更细）一致；
+  `scripts/validate_phase5.py` 已显式钉住 β2=90° 保持回归口径。
+
+工程门禁：fmt/clippy `-D warnings`/test 全绿（106 个测试，基线 100 + 新增 6：
+几何校验、sweep 汇总/失败点、performance_curve 数据组装、warm-start、
+伪瞬态等）。
+
+
+## 已知限制（v0.8.5）
 
 - 2D、层流、不可压、单相；无湍流模型、无空化、无 3D/轴向效应
   （叶轮眼圈入流以 2D 径向入流等效，无轮盖摩擦）。
 - MRF 为单旋转区 + 共节点交界面（无滑移网格/非协调插值）；
   瞬态+MRF 为冻结转子（旋转系固定网格），非真实转子扫掠。
-- 叶轮为径向直叶片 + 环形定子（无蜗壳/导叶）；均匀压力出口在
-  尾迹扇区有局部回流（见上表），效率为该 2D 模型口径下的数值，
+- 叶轮为后弯叶片（默认 β2=40°，β2=90° 为径向直叶片）+ 无叶扩压段
+  （无蜗壳/导叶；简易蜗壳原型实测效率低未采用，见 Phase 8 说明）；
+  验收几何（outer_radius=1.3）全工况出口回流为 0，但
+  outer_radius≥1.5 时稳态残差平台 ~3–8e-5（指标稳定、回流 0），
+  严格 <1e-6 收敛尚未达成；效率为该 2D 模型口径下的数值，
   不与真实泵效率直接对比。
 - Gmsh 输入为 `.msh` 4.1 ASCII/二进制（Tri3/Quad4/Line2，小端）；
   其它单元类型/大端二进制结构化报错。

@@ -238,6 +238,22 @@ pub struct CaseDefinition {
     /// Maximum outer iterations (steady total, or PIMPLE outer
     /// iterations per time step for transient cases).
     pub max_iterations: u64,
+    /// Pseudo-transient continuation target cell CFL (steady only,
+    /// Phase 8): local time stepping that damps SIMPLE limit cycles
+    /// in separated diffuser flows. `None` (default) is classic
+    /// steady SIMPLE; typical values 1-10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pseudo_transient_cfl: Option<f64>,
+    /// Relative tolerance of the inner momentum BiCGSTAB iterations
+    /// (`None` = solver default 1e-4). Tightening can lower the
+    /// outer-residual plateau on stiff impeller/diffuser cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub momentum_inner_tolerance: Option<f64>,
+    /// Non-orthogonal pressure corrector loops (`None` = solver
+    /// default; meshes above 10 degrees non-orthogonality always use
+    /// at least 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_orthogonal_correctors: Option<usize>,
     /// Normalised-residual convergence target (mesh-refinement independent).
     pub residual_tolerance: f64,
     /// Time scheme (transient cases).
@@ -318,6 +334,9 @@ impl Default for CaseDefinition {
             pressure_under_relaxation: 0.3,
             limiter_k: None,
             max_iterations: 1000,
+            pseudo_transient_cfl: None,
+            momentum_inner_tolerance: None,
+            non_orthogonal_correctors: None,
             residual_tolerance: 1.0e-6,
             time_scheme: TimeScheme::Bdf2,
             time_step: None,
@@ -429,6 +448,18 @@ impl CaseDefinition {
         }
         if let Some(k) = self.limiter_k {
             positive("limiter_k", k)?;
+        }
+        if let Some(cfl) = self.pseudo_transient_cfl {
+            positive("pseudo_transient_cfl", cfl)?;
+        }
+        if let Some(tol) = self.momentum_inner_tolerance {
+            positive("momentum_inner_tolerance", tol)?;
+        }
+        if self.non_orthogonal_correctors == Some(0) {
+            return Err(CoreError::invalid_case(
+                "non_orthogonal_correctors",
+                "must be >= 1",
+            ));
         }
         if self.max_iterations == 0 {
             return Err(CoreError::invalid_case("max_iterations", "must be > 0"));
