@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Mesh and field file I/O for openflow-rs (Gmsh, VTK/VTU, PVD)"
 
 [lints]

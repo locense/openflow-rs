@@ -12,6 +12,8 @@ version = "0.7.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/locense/openflow-rs"
+homepage = "https://github.com/locense/openflow-rs"
 
 [workspace.dependencies]
 cfd-core = { path = "crates/cfd-core" }
@@ -35,6 +37,10 @@ rmcp = { version = "3", default-features = false, features = [
 # Engineering red lines, effective from Phase 0: production and library code
 # must not unwrap/expect/panic. Tests in this workspace return Result and use
 # `?` instead of unwrapping, so no test-only exemption is needed.
+# homepage intentionally mirrors repository (project page is the repo).
+[workspace.lints.cargo]
+redundant_homepage = "allow"
+
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
