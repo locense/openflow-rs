@@ -1,4 +1,4 @@
-//! Gmsh `.msh` 4.1 (ASCII) mesh input.
+//! Gmsh `.msh` 4.1 mesh input (ASCII and binary, Phase 6).
 //!
 //! The parser reads `$MeshFormat`, `$PhysicalNames`, `$Entities`, `$Nodes`
 //! and `$Elements`, maps physical curves to named boundary patches and
@@ -10,8 +10,10 @@
 //! 15 (Point1, ignored). Multi-region meshes (several 2D physical
 //! surfaces, Phase 5 MRF) become co-node [`CellZone`]s partitioning the
 //! single mesh; zone coverage/overlap is validated (structured errors).
-//! Binary `.msh` files are rejected with a structured error asking for
-//! ASCII output (`Mesh.Binary = 0`, the Gmsh default).
+//! Binary `.msh` files (`Mesh.Binary = 1`) are parsed with the same
+//! validation as ASCII: `$MeshFormat` file-type 1, the little-endian
+//! check value 1, `size_t` headers (data-size 4 or 8), binary
+//! `$Entities` / `$Nodes` / `$Elements` blocks, ASCII `$PhysicalNames`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -154,7 +156,7 @@ pub fn parse_gmsh_msh_str(
                     return Err(parse_err(
                         ln,
                         format!(
-                            "unsupported Gmsh format version `{}`; expected 4.1 ASCII",
+                            "unsupported Gmsh format version `{}`; expected 4.1",
                             parts[0]
                         ),
                     ));
@@ -162,7 +164,8 @@ pub fn parse_gmsh_msh_str(
                 if parts[1] != "0" {
                     return Err(parse_err(
                         ln,
-                        "binary .msh is not supported; write ASCII (Mesh.Binary = 0)",
+                        "binary .msh passed to the ASCII parser; use \
+                         parse_gmsh_msh_bytes / read_gmsh_msh",
                     ));
                 }
                 saw_format = true;
@@ -708,14 +711,449 @@ pub fn boundary_condition_for(case: &CaseDefinition, patch_name: &str) -> Bounda
     }
 }
 
-/// Read a Gmsh `.msh` 4.1 ASCII file, assigning boundary conditions from
-/// the case definition (explicit assignments + name inference).
+/// Read a Gmsh `.msh` 4.1 file (ASCII or binary, auto-detected),
+/// assigning boundary conditions from the case definition (explicit
+/// assignments + name inference).
 pub fn read_gmsh_msh(path: &Path, case: &CaseDefinition) -> IoResult<GmshImport> {
-    let text = std::fs::read_to_string(path).map_err(|source| IoError::Fs {
+    let bytes = std::fs::read(path).map_err(|source| IoError::Fs {
         path: path.to_path_buf(),
         source,
     })?;
-    parse_gmsh_msh_str(&text, &|name| boundary_condition_for(case, name))
+    parse_gmsh_msh_bytes(&bytes, &|name| boundary_condition_for(case, name))
+}
+
+/// Parse Gmsh `.msh` 4.1 bytes, auto-detecting ASCII vs binary from the
+/// `$MeshFormat` file-type field. Both encodings go through identical
+/// physical-name / entity / zone validation ([`build_import`]).
+pub fn parse_gmsh_msh_bytes(
+    bytes: &[u8],
+    bc_for_patch: &dyn Fn(&str) -> BoundaryCondition,
+) -> IoResult<GmshImport> {
+    // Peek at the $MeshFormat payload line to decide the encoding.
+    let mut probe = ByteReader::new(bytes, 8);
+    let mut binary = None;
+    while let Some(line) = probe.read_line()? {
+        if line == "$MeshFormat" {
+            let content = probe
+                .read_line()?
+                .ok_or_else(|| parse_err(0, "unexpected end of file inside $MeshFormat"))?;
+            let parts: Vec<&str> = content.split_whitespace().collect();
+            if parts.len() < 3 {
+                return Err(parse_err(0, "malformed $MeshFormat line"));
+            }
+            if !parts[0].starts_with("4.") {
+                return Err(parse_err(
+                    0,
+                    format!(
+                        "unsupported Gmsh format version `{}`; expected 4.1",
+                        parts[0]
+                    ),
+                ));
+            }
+            binary = Some(match parts[1] {
+                "0" => false,
+                "1" => true,
+                other => {
+                    return Err(parse_err(
+                        0,
+                        format!("unsupported $MeshFormat file-type `{other}` (0=ASCII, 1=binary)"),
+                    ))
+                }
+            });
+            break;
+        }
+        if !line.is_empty() && !line.starts_with('$') {
+            break;
+        }
+    }
+    match binary {
+        Some(false) => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| parse_err(0, "ASCII .msh is not valid UTF-8"))?;
+            parse_gmsh_msh_str(text, bc_for_patch)
+        }
+        Some(true) => parse_gmsh_msh_binary(bytes, bc_for_patch),
+        None => Err(parse_err(0, "missing $MeshFormat section")),
+    }
+}
+
+/// Cursor over `.msh` bytes for the binary encoding. Integers are
+/// little-endian `i32`, counts/tags are `size_t` (`data_size` bytes,
+/// from `$MeshFormat`), coordinates are `f64`. Every read is bounds
+/// checked; truncation is a structured parse error, never a panic.
+struct ByteReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    data_size: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn new(bytes: &'a [u8], data_size: usize) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            data_size,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize, what: &str) -> IoResult<&'a [u8]> {
+        if self.remaining() < n {
+            return Err(parse_err(
+                0,
+                format!(
+                    "truncated binary .msh: need {n} bytes for {what}, {} remain",
+                    self.remaining()
+                ),
+            ));
+        }
+        let slice = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    /// Next text line (without the trailing newline / CR), or `None` at
+    /// end of file. Section headers and `$PhysicalNames` stay ASCII in
+    /// binary files.
+    fn read_line(&mut self) -> IoResult<Option<String>> {
+        if self.pos >= self.bytes.len() {
+            return Ok(None);
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+            self.pos += 1;
+        }
+        let raw = &self.bytes[start..self.pos];
+        if self.pos < self.bytes.len() {
+            self.pos += 1; // consume '\n'
+        }
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| parse_err(0, "non-UTF-8 text line in binary .msh"))?;
+        Ok(Some(text.trim_end_matches('\r').trim().to_owned()))
+    }
+
+    fn next_nonempty_line(&mut self) -> IoResult<Option<String>> {
+        loop {
+            match self.read_line()? {
+                Some(line) if line.is_empty() => continue,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn read_i32(&mut self, what: &str) -> IoResult<i64> {
+        let b = self.take(4, what)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64)
+    }
+
+    fn read_size(&mut self, what: &str) -> IoResult<i64> {
+        let value = match self.data_size {
+            4 => {
+                let b = self.take(4, what)?;
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64
+            }
+            8 => {
+                let b = self.take(8, what)?;
+                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            }
+            other => {
+                return Err(parse_err(
+                    0,
+                    format!("unsupported $MeshFormat data-size {other} (expected 4 or 8)"),
+                ))
+            }
+        };
+        i64::try_from(value)
+            .map_err(|_| parse_err(0, format!("{what} count {value} is implausibly large")))
+    }
+
+    fn read_f64(&mut self, what: &str) -> IoResult<f64> {
+        let b = self.take(8, what)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    /// Count sanity bound: a declared count can never exceed the bytes
+    /// left in the file (each item needs at least one byte), which
+    /// rejects corrupt headers before any large allocation.
+    fn check_count(&self, count: i64, what: &str) -> IoResult<usize> {
+        if count < 0 || count as u64 > self.remaining() as u64 + 1 {
+            return Err(parse_err(
+                0,
+                format!(
+                    "implausible {what} count {count} for {} remaining bytes",
+                    self.remaining()
+                ),
+            ));
+        }
+        Ok(count as usize)
+    }
+
+    /// After a binary section payload Gmsh writes `\n$End<Section>\n`.
+    fn expect_end(&mut self, section: &str) -> IoResult<()> {
+        let end = format!("$End{section}");
+        match self.next_nonempty_line()? {
+            Some(line) if line == end => Ok(()),
+            Some(line) => Err(parse_err(0, format!("expected {end}, got `{line}`"))),
+            None => Err(parse_err(0, format!("missing {end} (truncated file?)"))),
+        }
+    }
+
+    fn skip_unknown_binary_section(&mut self, section: &str) -> IoResult<()> {
+        // Unknown sections (e.g. $Periodic) are skipped by scanning for
+        // their $End marker at a line boundary.
+        let end = format!("$End{section}");
+        let needle = format!("\n{end}");
+        let haystack = &self.bytes[self.pos..];
+        let mut found = None;
+        if haystack.len() >= needle.len() {
+            for i in 0..=haystack.len() - needle.len() {
+                if &haystack[i..i + needle.len()] == needle.as_bytes() {
+                    found = Some(i);
+                    break;
+                }
+            }
+        }
+        match found {
+            Some(i) => {
+                self.pos += i + 1;
+                self.expect_end(section)
+            }
+            None => Err(parse_err(
+                0,
+                format!("missing {end} for unknown section ${section}"),
+            )),
+        }
+    }
+}
+
+fn parse_gmsh_msh_binary(
+    bytes: &[u8],
+    bc_for_patch: &dyn Fn(&str) -> BoundaryCondition,
+) -> IoResult<GmshImport> {
+    let mut reader = ByteReader::new(bytes, 8);
+    let mut physical_names: Vec<(i64, i64, String)> = Vec::new();
+    let mut entities = Entities::default();
+    let mut node_coords: HashMap<i64, [f64; 2]> = HashMap::new();
+    let mut elements: Vec<(i64, i64, i64, Vec<i64>)> = Vec::new();
+    let mut saw_format = false;
+    let mut saw_nodes = false;
+    let mut saw_elements = false;
+
+    while let Some(line) = reader.next_nonempty_line()? {
+        match line.as_str() {
+            "$MeshFormat" => {
+                let content = reader
+                    .next_nonempty_line()?
+                    .ok_or_else(|| parse_err(0, "unexpected end of file inside $MeshFormat"))?;
+                let parts: Vec<&str> = content.split_whitespace().collect();
+                if parts.len() < 3 || !parts[0].starts_with("4.") || parts[1] != "1" {
+                    return Err(parse_err(
+                        0,
+                        format!("malformed binary $MeshFormat `{content}`"),
+                    ));
+                }
+                let data_size: usize = parts[2]
+                    .parse()
+                    .map_err(|_| parse_err(0, "malformed $MeshFormat data-size"))?;
+                if data_size != 4 && data_size != 8 {
+                    return Err(parse_err(
+                        0,
+                        format!("unsupported $MeshFormat data-size {data_size} (expected 4 or 8)"),
+                    ));
+                }
+                reader.data_size = data_size;
+                // Endianness check value: int32 1 in file byte order.
+                let check = reader.read_i32("$MeshFormat endianness check")?;
+                if check != 1 {
+                    return Err(parse_err(
+                        0,
+                        format!(
+                            "binary .msh endianness check failed (read {check}, expected 1); \
+                             only little-endian files are supported"
+                        ),
+                    ));
+                }
+                saw_format = true;
+                reader.expect_end("MeshFormat")?;
+            }
+            "$PhysicalNames" => {
+                // ASCII even in binary files.
+                let content = reader
+                    .next_nonempty_line()?
+                    .ok_or_else(|| parse_err(0, "unexpected end of file inside $PhysicalNames"))?;
+                let n: i64 = content
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| parse_err(0, "malformed $PhysicalNames count"))?;
+                for _ in 0..reader.check_count(n, "$PhysicalNames")? {
+                    let entry = reader.next_nonempty_line()?.ok_or_else(|| {
+                        parse_err(0, "unexpected end of file inside $PhysicalNames")
+                    })?;
+                    let mut split = entry.splitn(3, char::is_whitespace);
+                    let dim = split
+                        .next()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .ok_or_else(|| parse_err(0, "malformed $PhysicalNames entry"))?;
+                    let tag = split
+                        .next()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .ok_or_else(|| parse_err(0, "malformed $PhysicalNames entry"))?;
+                    let name = split
+                        .next()
+                        .map(|s| s.trim().trim_matches('"').to_owned())
+                        .ok_or_else(|| parse_err(0, "physical name missing"))?;
+                    if name.is_empty() {
+                        return Err(parse_err(0, "physical name must not be empty"));
+                    }
+                    physical_names.push((dim, tag, name));
+                }
+                reader.expect_end("PhysicalNames")?;
+            }
+            "$Entities" => {
+                let n_points = reader.read_size("$Entities point count")?;
+                let n_curves = reader.read_size("$Entities curve count")?;
+                let n_surfaces = reader.read_size("$Entities surface count")?;
+                let n_volumes = reader.read_size("$Entities volume count")?;
+                if n_volumes > 0 {
+                    return Err(parse_err(
+                        0,
+                        "3D volume entities are not supported by this 2D solver",
+                    ));
+                }
+                for _ in 0..reader.check_count(n_points, "$Entities points")? {
+                    let tag = reader.read_i32("$Entities point tag")?;
+                    for _ in 0..3 {
+                        reader.read_f64("$Entities point coordinates")?;
+                    }
+                    let n_phys = reader.read_size("$Entities point physical count")?;
+                    let mut phys = Vec::new();
+                    for _ in 0..reader.check_count(n_phys, "physical tags")? {
+                        phys.push(reader.read_i32("$Entities physical tag")?);
+                    }
+                    entities.physical.insert((0, tag), phys);
+                }
+                for (dim, count) in [(1_i64, n_curves), (2_i64, n_surfaces)] {
+                    for _ in 0..reader.check_count(count, "$Entities curves/surfaces")? {
+                        let tag = reader.read_i32("$Entities tag")?;
+                        for _ in 0..6 {
+                            reader.read_f64("$Entities bounding box")?;
+                        }
+                        let n_phys = reader.read_size("$Entities physical count")?;
+                        let mut phys = Vec::new();
+                        for _ in 0..reader.check_count(n_phys, "physical tags")? {
+                            phys.push(reader.read_i32("$Entities physical tag")?);
+                        }
+                        entities.physical.insert((dim, tag), phys);
+                        let n_bounding = reader.read_size("$Entities bounding count")?;
+                        for _ in 0..reader.check_count(n_bounding, "bounding entities")? {
+                            reader.read_i32("$Entities bounding tag")?;
+                        }
+                    }
+                }
+                reader.expect_end("Entities")?;
+            }
+            "$Nodes" => {
+                let n_blocks = reader.read_size("$Nodes block count")?;
+                let _n_nodes = reader.read_size("$Nodes node count")?;
+                let _min_tag = reader.read_size("$Nodes min tag")?;
+                let _max_tag = reader.read_size("$Nodes max tag")?;
+                for _ in 0..reader.check_count(n_blocks, "$Nodes blocks")? {
+                    let _dim = reader.read_i32("$Nodes block entity dim")?;
+                    let _entity = reader.read_i32("$Nodes block entity tag")?;
+                    let parametric = reader.read_i32("$Nodes block parametric flag")?;
+                    let count = reader.read_size("$Nodes block node count")?;
+                    if parametric != 0 {
+                        return Err(parse_err(
+                            0,
+                            "parametric node coordinates are not supported; \
+                             write with Mesh.SaveAll / non-parametric output",
+                        ));
+                    }
+                    let count = reader.check_count(count, "$Nodes block nodes")?;
+                    let mut tags = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        tags.push(reader.read_size("$Nodes node tag")?);
+                    }
+                    for tag in tags {
+                        let x = reader.read_f64("$Nodes x")?;
+                        let y = reader.read_f64("$Nodes y")?;
+                        let _z = reader.read_f64("$Nodes z")?;
+                        if node_coords.insert(tag, [x, y]).is_some() {
+                            return Err(parse_err(0, format!("duplicate node tag {tag}")));
+                        }
+                    }
+                }
+                saw_nodes = true;
+                reader.expect_end("Nodes")?;
+            }
+            "$Elements" => {
+                let n_blocks = reader.read_size("$Elements block count")?;
+                let _n_elements = reader.read_size("$Elements element count")?;
+                let _min_tag = reader.read_size("$Elements min tag")?;
+                let _max_tag = reader.read_size("$Elements max tag")?;
+                for _ in 0..reader.check_count(n_blocks, "$Elements blocks")? {
+                    let dim = reader.read_i32("$Elements block entity dim")?;
+                    let entity = reader.read_i32("$Elements block entity tag")?;
+                    let elem_type = reader.read_i32("$Elements block element type")?;
+                    let count = reader.read_size("$Elements block element count")?;
+                    let nodes_per = match elem_type {
+                        15 => 1,
+                        1 => 2,
+                        2 => 3,
+                        3 => 4,
+                        other => {
+                            return Err(IoError::UnsupportedElement {
+                                element_type: other,
+                                detail: format!("entity dim {dim} tag {entity}"),
+                            })
+                        }
+                    };
+                    for _ in 0..reader.check_count(count, "$Elements block elements")? {
+                        let _tag = reader.read_size("$Elements element tag")?;
+                        let mut nodes = Vec::with_capacity(nodes_per);
+                        for _ in 0..nodes_per {
+                            nodes.push(reader.read_size("$Elements node tag")?);
+                        }
+                        elements.push((dim, entity, elem_type, nodes));
+                    }
+                }
+                saw_elements = true;
+                reader.expect_end("Elements")?;
+            }
+            other if other.starts_with('$') && !other.starts_with("$End") => {
+                reader.skip_unknown_binary_section(&other[1..])?;
+            }
+            other => {
+                return Err(parse_err(
+                    0,
+                    format!("unexpected content outside a section: `{other}`"),
+                ));
+            }
+        }
+    }
+
+    if !saw_format {
+        return Err(parse_err(0, "missing $MeshFormat section"));
+    }
+    if !saw_nodes || node_coords.is_empty() {
+        return Err(parse_err(0, "missing or empty $Nodes section"));
+    }
+    if !saw_elements || elements.is_empty() {
+        return Err(parse_err(0, "missing or empty $Elements section"));
+    }
+    build_import(
+        &physical_names,
+        &entities,
+        &node_coords,
+        &elements,
+        bc_for_patch,
+    )
 }
 
 #[cfg(test)]
@@ -829,12 +1267,14 @@ $EndElements
     }
 
     #[test]
-    fn rejects_binary_and_wrong_version() {
+    fn rejects_binary_in_ascii_parser_and_wrong_version() {
+        // Binary content must go through parse_gmsh_msh_bytes.
         let binary = TINY_MSH.replace("4.1 0 8", "4.1 1 8");
         assert!(matches!(
             parse_gmsh_msh_str(&binary, &wall_bc),
             Err(IoError::GmshParse { .. })
         ));
+        assert!(parse_gmsh_msh_bytes(binary.as_bytes(), &wall_bc).is_err());
         let old = TINY_MSH.replace("4.1 0 8", "2.2 0 8");
         assert!(matches!(
             parse_gmsh_msh_str(&old, &wall_bc),
@@ -948,5 +1388,163 @@ $EndElements
             Some(MeshFormat::GmshMsh)
         );
         assert_eq!(MeshFormat::from_path(Path::new("cylinder.vtu")), None);
+    }
+
+    /// Encode the TINY_MSH mesh in Gmsh 4.1 binary layout. The byte
+    /// layout (size_t headers, i32 tags, f64 coordinates, ASCII
+    /// $PhysicalNames, endianness check int) was verified against a
+    /// real Gmsh 4.15.2 `Mesh.Binary = 1` file during Phase 6; the
+    /// validate_phase6.py E2E re-checks against live Gmsh output.
+    fn tiny_msh_binary() -> Vec<u8> {
+        fn size(out: &mut Vec<u8>, value: u64) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        fn int(out: &mut Vec<u8>, value: i32) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        fn double(out: &mut Vec<u8>, value: f64) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"$MeshFormat\n4.1 1 8\n");
+        int(&mut out, 1); // endianness check
+        out.extend_from_slice(b"\n$EndMeshFormat\n");
+        out.extend_from_slice(
+            b"$PhysicalNames\n5\n1 1 \"inlet\"\n1 2 \"outlet\"\n1 3 \"top wall\"\n\
+              1 4 \"bottom\"\n2 5 \"fluid\"\n$EndPhysicalNames\n",
+        );
+        out.extend_from_slice(b"$Entities\n");
+        for count in [4_u64, 4, 1, 0] {
+            size(&mut out, count);
+        }
+        for tag in 1..=4_i32 {
+            int(&mut out, tag);
+            for _ in 0..3 {
+                double(&mut out, 0.0);
+            }
+            size(&mut out, 0);
+        }
+        for tag in 1..=4_i32 {
+            int(&mut out, tag);
+            for _ in 0..6 {
+                double(&mut out, 0.0);
+            }
+            size(&mut out, 1);
+            int(&mut out, tag);
+            size(&mut out, 2);
+            int(&mut out, 1);
+            int(&mut out, -2);
+        }
+        int(&mut out, 1);
+        for _ in 0..6 {
+            double(&mut out, 0.0);
+        }
+        size(&mut out, 1);
+        int(&mut out, 5);
+        size(&mut out, 4);
+        for tag in 1..=4_i32 {
+            int(&mut out, tag);
+        }
+        out.extend_from_slice(b"\n$EndEntities\n$Nodes\n");
+        for value in [1_u64, 4, 10, 40] {
+            size(&mut out, value);
+        }
+        int(&mut out, 2);
+        int(&mut out, 1);
+        int(&mut out, 0);
+        size(&mut out, 4);
+        for tag in [10_u64, 20, 30, 40] {
+            size(&mut out, tag);
+        }
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            double(&mut out, x);
+            double(&mut out, y);
+            double(&mut out, 0.0);
+        }
+        out.extend_from_slice(b"\n$EndNodes\n$Elements\n");
+        for value in [5_u64, 6, 1, 6] {
+            size(&mut out, value);
+        }
+        type Block<'a> = (i32, i32, i32, &'a [(u64, &'a [u64])]);
+        let blocks: [Block<'_>; 5] = [
+            (1, 1, 1, &[(1, &[40, 10])]),
+            (1, 2, 1, &[(2, &[20, 30])]),
+            (1, 3, 1, &[(3, &[30, 40])]),
+            (1, 4, 1, &[(4, &[10, 20])]),
+            (2, 1, 2, &[(5, &[10, 20, 30]), (6, &[10, 40, 30])]),
+        ];
+        for (dim, entity, elem_type, elems) in blocks {
+            int(&mut out, dim);
+            int(&mut out, entity);
+            int(&mut out, elem_type);
+            size(&mut out, elems.len() as u64);
+            for (tag, nodes) in elems {
+                size(&mut out, *tag);
+                for node in *nodes {
+                    size(&mut out, *node);
+                }
+            }
+        }
+        out.extend_from_slice(b"\n$EndElements\n");
+        out
+    }
+
+    #[test]
+    fn binary_msh_matches_ascii_parse() -> TestResult {
+        let case = CaseDefinition::default();
+        let ascii = parse_gmsh_msh_str(TINY_MSH, &|name| boundary_condition_for(&case, name))?;
+        let binary = parse_gmsh_msh_bytes(&tiny_msh_binary(), &|name| {
+            boundary_condition_for(&case, name)
+        })?;
+        assert_eq!(binary.mesh.n_cells(), ascii.mesh.n_cells());
+        assert_eq!(binary.mesh.n_nodes(), ascii.mesh.n_nodes());
+        assert_eq!(binary.mesh.nodes(), ascii.mesh.nodes());
+        assert_eq!(binary.mesh.cells(), ascii.mesh.cells());
+        let names = |import: &GmshImport| {
+            import
+                .mesh
+                .patches()
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&binary), names(&ascii));
+        assert_eq!(binary.cell_zone_of, ascii.cell_zone_of);
+        assert_eq!(binary.physical_names, ascii.physical_names);
+        assert!((binary.mesh.total_area() - 1.0).abs() < 1.0e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_msh_rejects_bad_endian_and_truncation() {
+        let good = tiny_msh_binary();
+        // Corrupt the endianness check value (right after the format line).
+        let mut bad_endian = good.clone();
+        let pos = bad_endian
+            .windows(8)
+            .position(|w| w == b"4.1 1 8\n")
+            .map(|i| i + 8)
+            .unwrap_or(0);
+        bad_endian[pos] = 2;
+        assert!(matches!(
+            parse_gmsh_msh_bytes(&bad_endian, &wall_bc),
+            Err(IoError::GmshParse { .. })
+        ));
+        // Truncations at several points must error, never panic.
+        for cut in [10, 60, good.len() / 2, good.len() - 5] {
+            assert!(
+                parse_gmsh_msh_bytes(&good[..cut], &wall_bc).is_err(),
+                "cut {cut}"
+            );
+        }
+        // Implausible count header.
+        let mut bad_count = good.clone();
+        let nodes_pos = bad_count
+            .windows(7)
+            .position(|w| w == b"$Nodes\n")
+            .map(|i| i + 7)
+            .unwrap_or(0);
+        bad_count[nodes_pos..nodes_pos + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_gmsh_msh_bytes(&bad_count, &wall_bc).is_err());
     }
 }

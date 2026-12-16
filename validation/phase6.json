@@ -1,0 +1,259 @@
+{
+  "phase": 6,
+  "version": "0.7.1",
+  "steps": {
+    "tools": [
+      "cancel_simulation",
+      "compare_cases",
+      "create_or_update_case",
+      "export_case_result",
+      "generate_mesh",
+      "get_case_status",
+      "get_centerline_profile",
+      "inspect_mesh",
+      "list_cases",
+      "query_wall_forces",
+      "query_wall_torque",
+      "render_case_result",
+      "sample_line",
+      "start_simulation"
+    ],
+    "server_info": {
+      "name": "openflow-rs",
+      "version": "0.7.1"
+    },
+    "binary_msh": {
+      "cells": 7586,
+      "nodes": 3939,
+      "binary_bytes": 377498,
+      "ascii_bytes": 324701,
+      "patches": [
+        "symmetry_bottom",
+        "cylinder",
+        "outlet",
+        "symmetry_top",
+        "inlet"
+      ],
+      "cell_zones": [
+        {
+          "cells": 7586,
+          "name": "fluid"
+        }
+      ],
+      "total_area": 749.6075224048489
+    },
+    "cylinder_compare": [
+      {
+        "case_id": "case-0001",
+        "cd": 2.083665892999604,
+        "cl": 1.5882552393764295,
+        "converged": true,
+        "delta_p_total": null,
+        "efficiency": null,
+        "elapsed_seconds": 10.861909473,
+        "final_residual": 9.98293945588964e-07,
+        "flow_rate_q": null,
+        "force_patch": "cylinder",
+        "iterations": 571,
+        "mass_relative_imbalance": 3.100962448821561e-10,
+        "mesh_cells": 7586,
+        "mesh_nodes": 3939,
+        "name": "cyl-re20",
+        "outlet_backflow_fraction": 0.0,
+        "patch_flows": {
+          "cylinder": 0.0,
+          "inlet": -15.000000000000002,
+          "outlet": 15.000000009302887,
+          "symmetry_bottom": 0.0,
+          "symmetry_top": 0.0
+        },
+        "shaft_power": null,
+        "solver": "steady",
+        "state": "completed",
+        "strouhal": null,
+        "torque_z": null
+      },
+      {
+        "case_id": "case-0002",
+        "cd": 1.554212161801887,
+        "cl": 1.4283368640261433,
+        "converged": true,
+        "delta_p_total": null,
+        "efficiency": null,
+        "elapsed_seconds": 8.096914437,
+        "final_residual": 9.868129617318648e-07,
+        "flow_rate_q": null,
+        "force_patch": "cylinder",
+        "iterations": 421,
+        "mass_relative_imbalance": 5.728255798907852e-10,
+        "mesh_cells": 7586,
+        "mesh_nodes": 3939,
+        "name": "cyl-re40",
+        "outlet_backflow_fraction": 0.0,
+        "patch_flows": {
+          "cylinder": 0.0,
+          "inlet": -15.000000000000002,
+          "outlet": 14.999999982815233,
+          "symmetry_bottom": 0.0,
+          "symmetry_top": 0.0
+        },
+        "shaft_power": null,
+        "solver": "steady",
+        "state": "completed",
+        "strouhal": null,
+        "torque_z": null
+      }
+    ],
+    "compare_errors": {
+      "unknown_case_error": true,
+      "empty_list_error": true,
+      "unfinished_state": "created"
+    },
+    "impeller_compare": [
+      {
+        "case_id": "case-0004",
+        "cd": 1.1159800610798702e-05,
+        "cl": 0.0007529462859272037,
+        "converged": true,
+        "delta_p_total": 2.065286602857325,
+        "efficiency": 0.524398325768089,
+        "elapsed_seconds": 4.483763853,
+        "final_residual": 9.953402244812221e-07,
+        "flow_rate_q": 0.5044612033510646,
+        "force_patch": "blades",
+        "iterations": 1068,
+        "mass_relative_imbalance": 2.146502549687498e-09,
+        "mesh_cells": 3570,
+        "mesh_nodes": 1950,
+        "name": "impeller6",
+        "outlet_backflow_fraction": 0.2916666666666667,
+        "patch_flows": {
+          "blades": -1.942890293094024e-16,
+          "inlet": -0.5044612033510646,
+          "outlet": 0.5044612191116448
+        },
+        "shaft_power": 1.9867663830089943,
+        "solver": "steady",
+        "state": "completed",
+        "strouhal": null,
+        "torque_z": 0.9933831915044972
+      },
+      {
+        "case_id": "case-0005",
+        "cd": -0.0020251083906793685,
+        "cl": 0.0012150273513419703,
+        "converged": true,
+        "delta_p_total": 1.37835924881665,
+        "efficiency": 0.41406512288309744,
+        "elapsed_seconds": 3.406286668,
+        "final_residual": 9.818321247265924e-07,
+        "flow_rate_q": 0.51943790405774,
+        "force_patch": "blades",
+        "iterations": 735,
+        "mass_relative_imbalance": 1.4576579773983108e-09,
+        "mesh_cells": 3506,
+        "mesh_nodes": 1895,
+        "name": "impeller4",
+        "outlet_backflow_fraction": 0.6388888888888888,
+        "patch_flows": {
+          "blades": -2.7755575615628914e-17,
+          "inlet": -0.51943790405774,
+          "outlet": 0.5194379126683961
+        },
+        "shaft_power": 1.7291290661205032,
+        "solver": "steady",
+        "state": "completed",
+        "strouhal": null,
+        "torque_z": 0.8645645330602516
+      }
+    ],
+    "dual_inlet": {
+      "mesh_cells": 1868,
+      "q_west": 1.2015,
+      "q_north": 0.6001875000000001,
+      "q_out": 1.8016875007852968,
+      "flow_ratio": 2.001874414245548,
+      "mass_relative_imbalance": 2.1793360907864223e-10,
+      "iterations": 242,
+      "converged": true
+    },
+    "stdout_lines": 238
+  },
+  "elapsed_seconds": 31.376452922821045,
+  "gates": [
+    {
+      "gate": "binary_msh_matches_ascii",
+      "passed": true,
+      "measured": {
+        "cells": 7586,
+        "nodes": 3939,
+        "binary_bytes": 377498,
+        "ascii_bytes": 324701,
+        "patches": [
+          "symmetry_bottom",
+          "cylinder",
+          "outlet",
+          "symmetry_top",
+          "inlet"
+        ],
+        "cell_zones": [
+          {
+            "cells": 7586,
+            "name": "fluid"
+          }
+        ],
+        "total_area": 749.6075224048489
+      }
+    },
+    {
+      "gate": "compare_cases_cylinder_re20_re40",
+      "passed": true,
+      "measured": [
+        {
+          "name": "cyl-re20",
+          "cd": 2.083665892999604,
+          "cl": 1.5882552393764295
+        },
+        {
+          "name": "cyl-re40",
+          "cd": 1.554212161801887,
+          "cl": 1.4283368640261433
+        }
+      ]
+    },
+    {
+      "gate": "compare_cases_impeller_pump_metrics",
+      "passed": true,
+      "measured": [
+        {
+          "name": "impeller6",
+          "q": 0.5044612033510646,
+          "delta_p_total": 2.065286602857325,
+          "torque_z": 0.9933831915044972,
+          "efficiency": 0.524398325768089
+        },
+        {
+          "name": "impeller4",
+          "q": 0.51943790405774,
+          "delta_p_total": 1.37835924881665,
+          "torque_z": 0.8645645330602516,
+          "efficiency": 0.41406512288309744
+        }
+      ]
+    },
+    {
+      "gate": "dual_inlet_distinct_profiles",
+      "passed": true,
+      "measured": {
+        "mesh_cells": 1868,
+        "q_west": 1.2015,
+        "q_north": 0.6001875000000001,
+        "q_out": 1.8016875007852968,
+        "flow_ratio": 2.001874414245548,
+        "mass_relative_imbalance": 2.1793360907864223e-10,
+        "iterations": 242,
+        "converged": true
+      }
+    }
+  ]
+}

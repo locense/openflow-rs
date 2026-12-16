@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cfd_core::mesh::BoundaryCondition;
-use cfd_core::postprocess::{mass_balance, wall_force};
+use cfd_core::postprocess::{mass_balance, wall_force, wall_torque, WallRotation};
 use cfd_core::simple::{Residuals, SteadyResult};
 use cfd_core::transient::{ForceSample, TransientResult};
 use cfd_core::{CaseDefinition, SolveControl};
@@ -604,6 +604,280 @@ impl CaseManager {
     }
 }
 
+/// Strouhal number from a lift-coefficient history: upward zero
+/// crossings of `Cl - mean(Cl)` over the second half of the record
+/// (start-up transient discarded), `St = f * L_ref / U_ref`. Returns
+/// `None` with fewer than two crossings (no periodic shedding in the
+/// record) instead of inventing a value.
+pub fn strouhal_from_cl_history(
+    history: &[ForceSample],
+    reference_length: f64,
+    reference_velocity: f64,
+) -> Option<f64> {
+    if history.len() < 8 || reference_velocity <= 0.0 || reference_length <= 0.0 {
+        return None;
+    }
+    let window = &history[history.len() / 2..];
+    let mean = window.iter().map(|s| s.cl).sum::<f64>() / window.len() as f64;
+    let mut crossings = Vec::new();
+    for pair in window.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (ya, yb) = (a.cl - mean, b.cl - mean);
+        if ya < 0.0 && yb >= 0.0 && yb > ya {
+            let frac = -ya / (yb - ya);
+            crossings.push(a.time + frac * (b.time - a.time));
+        }
+    }
+    if crossings.len() < 2 {
+        return None;
+    }
+    let period = (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f64;
+    if period <= 0.0 {
+        return None;
+    }
+    Some(reference_length / (period * reference_velocity))
+}
+
+/// One row of a `compare_cases` table. Metrics that do not apply to a
+/// case (no result yet, steady case has no Strouhal number, non-MRF
+/// case has no pump efficiency, ...) are JSON `null`, never fabricated;
+/// `notes` states the convention used for each derived quantity.
+fn compare_row(record: &CaseRecord, force_patch: Option<&str>, multiplier: f64) -> Value {
+    let definition = &record.definition;
+    let mut row = json!({
+        "case_id": record.id,
+        "name": definition.name,
+        "state": record.state.to_string(),
+        "solver": format!("{:?}", definition.solver).to_lowercase(),
+        "mesh_cells": Value::Null,
+        "mesh_nodes": Value::Null,
+        "converged": Value::Null,
+        "iterations": Value::Null,
+        "elapsed_seconds": Value::Null,
+        "final_residual": Value::Null,
+        "cd": Value::Null,
+        "cl": Value::Null,
+        "force_patch": Value::Null,
+        "strouhal": Value::Null,
+        "flow_rate_q": Value::Null,
+        "delta_p_total": Value::Null,
+        "torque_z": Value::Null,
+        "shaft_power": Value::Null,
+        "efficiency": Value::Null,
+        "outlet_backflow_fraction": Value::Null,
+        "mass_relative_imbalance": Value::Null,
+        "patch_flows": Value::Null,
+    });
+    let Some(data) = &record.result else {
+        return row;
+    };
+    let mesh = &data.import.mesh;
+    let result = &data.result;
+    row["mesh_cells"] = json!(mesh.n_cells());
+    row["mesh_nodes"] = json!(mesh.n_nodes());
+    row["converged"] = json!(result.converged);
+    row["iterations"] = json!(result.iterations);
+    row["elapsed_seconds"] = json!(data.elapsed_seconds);
+    row["final_residual"] = json!(result.final_residuals().map(|r| r.overall));
+    row["outlet_backflow_fraction"] = json!(result.backflow.backflow_fraction);
+    let mass = mass_balance(mesh, &result.face_flux);
+    row["mass_relative_imbalance"] = json!(mass.relative_imbalance);
+    // Signed volumetric flow per boundary patch (positive = leaving).
+    let mut patch_flows = serde_json::Map::new();
+    for (i, patch) in mesh.patches().iter().enumerate() {
+        let flow: f64 = mesh
+            .patch_faces(i)
+            .iter()
+            .map(|&fi| result.face_flux[fi])
+            .sum::<f64>()
+            / definition.density;
+        patch_flows.insert(patch.name.clone(), json!(flow));
+    }
+    row["patch_flows"] = Value::Object(patch_flows);
+
+    // Primary force patch: explicit argument, else the case force
+    // patch, else a conventional body patch, else the first wall.
+    let patch_name = force_patch
+        .map(str::to_owned)
+        .or_else(|| definition.force_patch.clone())
+        .or_else(|| {
+            ["cylinder", "blades", "body", "wall"]
+                .iter()
+                .find(|name| mesh.patch_index(name).is_some())
+                .map(|name| (*name).to_owned())
+        })
+        .or_else(|| {
+            mesh.patches()
+                .iter()
+                .find(|patch| patch.bc.is_wall())
+                .map(|patch| patch.name.clone())
+        });
+    if let Some(name) = &patch_name {
+        if let Ok(force) = wall_force(
+            mesh,
+            name,
+            &result.u,
+            &result.v,
+            &result.p,
+            definition.dynamic_viscosity,
+        ) {
+            let u_ref = definition.effective_reference_velocity();
+            row["force_patch"] = json!(name);
+            row["cd"] = json!(
+                multiplier
+                    * force.drag_coefficient(
+                        definition.density,
+                        u_ref,
+                        definition.reference_length
+                    )
+            );
+            row["cl"] = json!(
+                multiplier
+                    * force.lift_coefficient(
+                        definition.density,
+                        u_ref,
+                        definition.reference_length
+                    )
+            );
+        }
+    }
+
+    if let Some(transient) = &data.transient {
+        // Transient Cd/Cl are history means over the second half,
+        // matching the Strouhal window; amplitude is (max-min)/2 there.
+        let history = &transient.force_history;
+        if !history.is_empty() {
+            let window = &history[history.len() / 2..];
+            let n = window.len() as f64;
+            row["cd"] = json!(multiplier * window.iter().map(|s| s.cd).sum::<f64>() / n);
+            row["cl"] = json!(multiplier * window.iter().map(|s| s.cl).sum::<f64>() / n);
+            let cl_max = window
+                .iter()
+                .map(|s| s.cl)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let cl_min = window.iter().map(|s| s.cl).fold(f64::INFINITY, f64::min);
+            row["cl_amplitude"] = json!(multiplier * (cl_max - cl_min) / 2.0);
+            row["force_patch"] = json!(transient.force_patch);
+        }
+        row["strouhal"] = json!(strouhal_from_cl_history(
+            history,
+            definition.reference_length,
+            definition.effective_reference_velocity(),
+        ));
+        row["iterations"] = json!(transient.total_outer_iterations);
+        row["time_steps"] = json!(transient.steps);
+    }
+
+    // Pump metrics, MRF cases only: Q from the inlet mass flow,
+    // mass-weighted total-pressure rise inlet -> outlet, Tz = torque
+    // exerted by the rotating walls on the fluid, P = omega * Tz,
+    // eta = Q * delta_p_total / P (Phase 5 conventions).
+    if let Some(mrf) = &definition.mrf {
+        let rho = definition.density;
+        let q = mass.inlet_flow / rho;
+        row["flow_rate_q"] = json!(q);
+        let total_pressure = |want_inlet: bool| -> Option<f64> {
+            let (mut num, mut den) = (0.0, 0.0);
+            for (fi, face) in mesh.faces().iter().enumerate() {
+                let Some(patch) = face.patch else { continue };
+                let is_inlet = matches!(mesh.patches()[patch].bc, BoundaryCondition::Inlet { .. });
+                let is_outlet = matches!(
+                    mesh.patches()[patch].bc,
+                    BoundaryCondition::PressureOutlet { .. }
+                );
+                if (want_inlet && !is_inlet) || (!want_inlet && !is_outlet) {
+                    continue;
+                }
+                let velocity = if want_inlet {
+                    match definition.boundary(&mesh.patches()[patch].name) {
+                        Some(def) => def.velocity_at(face.centre),
+                        None => mesh.patches()[patch]
+                            .bc
+                            .velocity_at(face.centre)
+                            .unwrap_or([0.0, 0.0]),
+                    }
+                } else {
+                    [result.u[face.owner], result.v[face.owner]]
+                };
+                let pt =
+                    result.p[face.owner] + 0.5 * rho * (velocity[0].powi(2) + velocity[1].powi(2));
+                // Signed mass weighting into the domain at the inlet,
+                // out of it at the outlet (backflow faces weigh negative).
+                let weight = if want_inlet {
+                    -result.face_flux[fi]
+                } else {
+                    result.face_flux[fi]
+                };
+                num += weight * pt;
+                den += weight;
+            }
+            if den.abs() > 0.0 {
+                Some(num / den)
+            } else {
+                None
+            }
+        };
+        if let (Some(pt_in), Some(pt_out)) = (total_pressure(true), total_pressure(false)) {
+            row["delta_p_total"] = json!(pt_out - pt_in);
+        }
+        let mut torque_on_fluid = 0.0;
+        let mut torque_ok = !mrf.rotating_wall_patches.is_empty();
+        for name in &mrf.rotating_wall_patches {
+            match wall_torque(
+                mesh,
+                name,
+                &result.u,
+                &result.v,
+                &result.p,
+                definition.dynamic_viscosity,
+                WallRotation {
+                    centre: mrf.centre,
+                    omega: 0.0,
+                },
+            ) {
+                Ok(torque_fluid_on_wall) => torque_on_fluid -= torque_fluid_on_wall,
+                Err(_) => torque_ok = false,
+            }
+        }
+        if torque_ok {
+            row["torque_z"] = json!(torque_on_fluid);
+            let power = mrf.omega * torque_on_fluid;
+            row["shaft_power"] = json!(power);
+            if let Some(delta_p) = row["delta_p_total"].as_f64() {
+                if power != 0.0 {
+                    row["efficiency"] = json!(q * delta_p / power);
+                }
+            }
+        }
+    }
+    row
+}
+
+/// Horizontal comparison table for `compare_cases` (Phase 6): one row
+/// per case, in the order requested, plus the metric conventions.
+/// Unknown ids are rejected by the caller before this is built;
+/// unfinished cases appear with their state and null metrics.
+pub fn compare_cases_json(
+    records: &[CaseRecord],
+    force_patch: Option<&str>,
+    symmetry_multiplier: f64,
+) -> Value {
+    json!({
+        "cases": records
+            .iter()
+            .map(|record| compare_row(record, force_patch, symmetry_multiplier))
+            .collect::<Vec<_>>(),
+        "symmetry_multiplier": symmetry_multiplier,
+        "notes": {
+            "cd_cl": "primary force patch (force_patch argument, else case force_patch, else cylinder/blades/body/wall, else first wall); transient values are second-half history means with cl_amplitude=(max-min)/2",
+            "strouhal": "transient only: upward zero crossings of Cl-mean(Cl) over the second half of the force history, St = f*L_ref/U_ref; null when fewer than 2 crossings",
+            "pump_metrics": "MRF cases only: Q = inlet mass flow / rho, delta_p_total = mass-weighted total pressure outlet minus inlet, torque_z = rotating-wall torque on the fluid, shaft_power = omega*torque_z, efficiency = Q*delta_p_total/shaft_power",
+            "patch_flows": "signed volumetric flow per boundary patch, positive leaving the domain",
+            "null_metrics": "metric does not apply or case has no completed result; state is reported instead of fabricating values",
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,5 +951,49 @@ mod tests {
             parameters: json!({}),
         });
         assert_eq!(manager.list_mesh_ids(), vec![first]);
+    }
+
+    #[test]
+    fn strouhal_from_synthetic_cl_history() {
+        // Cl = 0.3 sin(2 pi f t), f = 0.165, dt = 0.05, t to 60.
+        let history: Vec<ForceSample> = (0..=1200)
+            .map(|i| {
+                let time = i as f64 * 0.05;
+                ForceSample {
+                    step: i,
+                    time,
+                    fx: 0.0,
+                    fy: 0.0,
+                    cd: 1.35,
+                    cl: 0.3 * (2.0 * std::f64::consts::PI * 0.165 * time).sin(),
+                }
+            })
+            .collect();
+        let st = strouhal_from_cl_history(&history, 1.0, 1.0).unwrap_or(0.0);
+        assert!((st - 0.165).abs() < 0.002, "St {st}");
+        // Constant Cl (steady) has no crossings -> null, not fabricated.
+        let flat: Vec<ForceSample> = history
+            .iter()
+            .map(|s| ForceSample { cl: 0.0, ..*s })
+            .collect();
+        assert!(strouhal_from_cl_history(&flat, 1.0, 1.0).is_none());
+        assert!(strouhal_from_cl_history(&[], 1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn compare_cases_reports_state_and_nulls_for_unfinished() -> TestResult {
+        let (mut manager, dir) = temp_manager("compare");
+        let id = manager.create_case(CaseDefinition::default(), None, PathBuf::from("a.msh"))?;
+        let record = manager.get_case(&id)?.clone();
+        let table = compare_cases_json(&[record], None, 1.0);
+        let row = &table["cases"][0];
+        assert_eq!(row["case_id"], id);
+        assert_eq!(row["state"], "created");
+        assert!(row["cd"].is_null());
+        assert!(row["strouhal"].is_null());
+        assert!(row["efficiency"].is_null());
+        assert!(table["notes"]["null_metrics"].is_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

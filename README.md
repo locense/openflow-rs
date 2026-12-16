@@ -1,15 +1,72 @@
 # openflow-rs
 
 开源 2D 有限体积法（FVM）流体仿真软件：**纯 Rust 数值内核 + Fluent 级工程验证 +
-SolidCraft 式 AI 闭环 MCP 控制架构**。**v0.7.0 已收官**（Phase 0–5 全部量化验收通过：稳态/瞬态求解器、
-卡门涡街动画、旋转机械 MRF 离心叶轮与完整 MCP 工具链）。
+SolidCraft 式 AI 闭环 MCP 控制架构**。**当前版本 v0.7.1**（Phase 0–5 于 v0.7.0 收官：
+稳态/瞬态求解器、卡门涡街动画、旋转机械 MRF 离心叶轮与完整 MCP 工具链；
+Phase 6 补齐开源展示、多算例对比、二进制网格与多入口剖面）。
+
+![卡门涡街涡量动画（圆柱 Re=100，St=0.1648，平均 Cd=1.355，Cl 幅值 0.330）](figures/phase4_karman.gif)
+
+*卡门涡街（Phase 4）：全域圆柱 Re=100 瞬态 PIMPLE，统计窗口 t*∈[120,150]，
+St=0.1648、平均 Cd=1.355、Cl 幅值 0.330，出口回流 0。*
+
+![2D 离心叶轮 MRF（6 叶片，Re_omega=128，eta=0.512）](figures/phase5_impeller.png)
+
+*离心叶轮 MRF（Phase 5）：6 叶片径向直叶片，Re_ω=128，
+Δp_total=2.078、Q=0.505、Tz=1.024、水力效率 η=0.512。*
+
+![圆柱绕流（Re=20/40，Cd 与尾迹长达标）](figures/phase2_cylinder.png)
+
+*圆柱绕流（Phase 2）：镜像半域真实 Gmsh 网格，Re=20 时 Cd=2.096、Lw/D=0.948；
+Re=40 时 Cd=1.560、Lw/D=2.307。*
+
+## 核心特性速览
+
+- **稳态 SIMPLE**：非结构化面基网格、扩展邻居 LSQ 梯度、Van Leer/二阶迎风延迟修正 +
+  Venkatakrishnan 限制器、Rhie-Chow、动量 BiCGSTAB、压力 PCG + CSR IC(0)（Jacobi 可切换）、
+  压力出口 inletOutlet 回流稳定化；Ghia 方腔 Re=100/400/1000、后台阶、圆柱绕流定量达标。
+- **瞬态 PIMPLE**：BDF1/BDF2（默认 BDF2）、Choi 1999 时间一致 Rhie-Chow、CFL 监控、
+  每步力时程、`.pvd` + 快照序列、涡量 GIF；Couette 时间阶 0.993/2.016，卡门涡街 St 达标。
+- **旋转机械 MRF**：多区域 cell_zones、绝对速度公式（相对通量 + 仅科氏源项）、
+  非圆叶片真实扫掠通量、wall_torque 含 −μω 曲率修正；Taylor-Couette 双区扭矩误差 0.046%。
+- **AI 闭环 MCP**：14 个工具（网格生成/检查、多算例状态机、异步求解+进度+取消、
+  力/扭矩查询、采样、导出、无头出图、多算例横向对比 `compare_cases`），
+  stdout 纯 JSON-RPC；Gmsh 划网格与 matplotlib 出图统一 Python 子进程。
+- **基础 IO**：Gmsh `.msh` 4.1 ASCII + **二进制**解析（同等校验）、多入口各自独立
+  速度/剖面（均匀/抛物线/径向）、VTK/VTU/PVD 导出、`case.toml`/JSON 声明式配置。
+- **工程红线**：四 crate 职责边界（cfd-core 零 I/O）、全程 f64、thiserror 结构化错误、
+  生产代码零 unwrap/expect/panic、热循环零堆分配；每阶段 fmt/clippy/test 全绿 + 量化验收。
+
+### 典型 MCP 闭环调用示例
+
+AI 客户端连接 `cfd-mcp`（stdio）后，一次圆柱绕流对比的工具调用链：
+
+```jsonc
+// 1) 生成网格（模板或 custom_geo）
+generate_mesh      {"template": "cylinder",
+                    "parameters": {"surface_size": 0.03, "near_size": 0.07, "wake_size": 0.14}}
+// 2) 建两个工况（Re=20 / Re=40，共享 CaseDefinition 默认值）
+create_or_update_case {"mesh_id": "mesh-0001",
+                       "case": {"name": "cyl-re20", "dynamic_viscosity": 0.05, ...}}
+create_or_update_case {"mesh_id": "mesh-0001",
+                       "case": {"name": "cyl-re40", "dynamic_viscosity": 0.025, ...}}
+// 3) 异步求解（带 progressToken 推送 notifications/progress，可随时 cancel_simulation）
+start_simulation   {"case_id": "case-0001", "timeout_seconds": 900}
+start_simulation   {"case_id": "case-0002", "timeout_seconds": 900}
+// 4) 横向对比 + 出图
+compare_cases      {"case_ids": ["case-0001", "case-0002"], "symmetry_multiplier": 2.0}
+render_case_result {"case_id": "case-0001", "kind": "vorticity"}
+```
+
+`compare_cases` 返回每算例的网格规模、收敛/迭代/耗时、Cd/Cl（瞬态另含 St）、
+叶轮工况的 Q/Δp_total/Tz/η、出口回流占比与质量不平衡；不适用指标为 `null` 并注明口径。
 
 ## 架构（四 Crate，职责边界严禁越界）
 
 | Crate | 职责 |
 |---|---|
 | `crates/cfd-core` | 纯数值计算内核，**严格零 I/O**（不读写文件、不调子进程、不打印日志），仅通过回调/令牌与外部交互 |
-| `crates/cfd-io` | 网格与场文件 I/O：Gmsh `.msh` 4.1 解析（含多区域 2D Physical Surface）、VTK/VTU 写出、ParaView `.pvd` 时间序列导出；`case.toml`/JSON 解析 |
+| `crates/cfd-io` | 网格与场文件 I/O：Gmsh `.msh` 4.1 ASCII + 二进制解析（含多区域 2D Physical Surface）、VTK/VTU 写出、ParaView `.pvd` 时间序列导出；`case.toml`/JSON 解析 |
 | `crates/cfd-cli` | 命令行入口，与 MCP 共用同一 `CaseDefinition` 声明式配置及完全一致的默认参数 |
 | `crates/cfd-mcp` | stdio MCP 服务端（rmcp + tokio + schemars，独立 binary `cfd-mcp`），按 `config/state/runner/tools/mesh_gen/render/lib` 拆分 |
 
@@ -42,20 +99,22 @@ cargo build --release -p cfd-mcp              # MCP 服务端 binary
 cargo run --release -p cfd-cli -- solve validation/phase4/karman_re100.toml \
     --output-dir /tmp/karman-out   # 瞬态 PIMPLE：snapshots/ + result.pvd + force_history.json
 .venv/bin/python scripts/validate_phase5.py   # Phase 5 MRF 验收（Couette 双区扭矩 + 4/6 叶片叶轮 + MCP E2E，约 80 s 不含构建）
+.venv/bin/python scripts/validate_phase6.py   # Phase 6 验收（二进制 .msh 一致性 + compare_cases + 双入口 E2E）
 ```
 
 MCP 服务端配置（环境变量）：`OPENFLOW_CASES_DIR`（算例根目录，默认
 `./cases`，每算例独立子目录落盘 `case.toml`/`summary.json`/`result.vtu`）、
 `OPENFLOW_PYTHON`（Gmsh/matplotlib 解释器，默认本地 `.venv/bin/python`
 → `python3`）。在 MCP 客户端中将命令指向 `target/release/cfd-mcp`
-（工作目录设为仓库根）即可。工具清单（13 个）：`generate_mesh`
+（工作目录设为仓库根）即可。工具清单（14 个）：`generate_mesh`
 （channel/backward_step/cylinder/impeller/custom_geo）、`inspect_mesh`、
 `create_or_update_case`、`start_simulation`（异步 + `timeout_seconds` +
 取消 + `notifications/progress`）、`get_case_status`、`cancel_simulation`、
 `list_cases`、`query_wall_forces`（瞬态含力时程）、`query_wall_torque`、`sample_line`、
 `get_centerline_profile`、`export_case_result`（VTU/VTK/PVD 快照序列）、
 `render_case_result`（velocity/pressure/streamlines/residuals/centerline/
-vorticity/force_history/animation GIF，支持 `xlim`/`ylim`）。
+vorticity/force_history/animation GIF，支持 `xlim`/`ylim`）、
+`compare_cases`（多算例横向对比表，Phase 6）。
 
 Python 环境（Gmsh + Matplotlib）：
 
@@ -78,6 +137,7 @@ python3 -m venv .venv
 | 3 | SolidCraft 式 MCP 闭环（多算例 CaseManager、异步/进度/取消、网格/后处理/无头出图） | 真实 stdio JSON-RPC E2E 全链路 | v0.5.0 |
 | 4 | 瞬态 PIMPLE 与卡门涡街（BDF1/BDF2、时间一致 Rhie-Chow、`.pvd`、GIF） | Couette 时间收敛阶 ≈1/≈2；圆柱 Re=100 `St∈[0.162,0.175]` 等 | v0.6.0 |
 | 5 | 旋转机械 MRF 与 2D 离心叶轮（多区域 CellZone、绝对速度 MRF、叶片扫掠通量、wall_torque） | Taylor-Couette 扭矩误差 <2.5%；叶轮 `0<η<1`；MCP E2E | v0.7.0 |
+| 6 | 开源展示与基础补全（README 成果图、`compare_cases`、二进制 `.msh`、多入口独立剖面） | 二进制/ASCII 解析一致；compare_cases E2E；双入口流量比实测 | v0.7.1 |
 
 ## 当前状态
 
@@ -365,7 +425,33 @@ server version 0.7.0。
 （83 个测试；新增 zone 校验、相对通量/科氏源项、
 扫掠通量、双区 Couette 扭矩、瞬态 MRF 等测试）。
 
-## 已知限制（v0.7.0）
+**Phase 6 已验收（`v0.7.1`，2026-12-16）**：开源展示与基础能力补全：
+
+- README 首页成果图（卡门涡街 GIF、叶轮、圆柱）+ 核心特性速览 + MCP 闭环示例（见上）。
+- MCP 新增 `compare_cases(case_ids)`（工具 13→14）：横向汇总网格规模、收敛状态、
+  迭代/耗时、Cd/Cl/St（瞬态力时程二分窗口过零测频）、叶轮 Q/Δp_total/Tz/P/η、
+  出口回流占比、质量不平衡与各 patch 流量；不适用指标为 `null` 并注明口径，
+  未知 id/空列表结构化报错，未完成算例报告状态 + null 指标。
+- Gmsh `.msh` 4.1 **二进制**解析（`cfd-io/src/mesh.rs`）：file-type=1、endianness
+  校验、size_t 头（data-size 4/8）、二进制 Entities/Nodes/Elements 块，
+  与 ASCII 同等 Physical/entity/zone 校验；截断/坏 endian/荒谬计数结构化报错。
+- **多入口独立剖面**：求解器 per-patch inlet profile（`attach_inlet_profiles`），
+  每 inlet patch 各自速度/剖面（均匀/抛物线/径向），移除单 distinct 入口限制；
+  CLI/MCP 共用同一路径，旧单入口 `case.toml` 向后兼容。
+
+量化验收（`scripts/validate_phase6.py` 真实 stdio JSON-RPC E2E，明细见
+[`validation/phase6.json`](validation/phase6.json)）：
+
+| 项 | 实测 |
+|---|---|
+| 二进制 vs ASCII（真实 Gmsh 重写圆柱网格 7,586 Tri3） | cells/nodes/faces/patches/zones 全等，总面积差 <1e-9 |
+| compare 圆柱 Re=20 / Re=40（半域 ×2） | Cd=2.0837 / 1.5542（Phase 2 门禁内），回流 0，质量不平衡 ≤5.7e-10，St/η 为 null（稳态/非 MRF） |
+| compare 叶轮 6 / 4 叶片（粗网格 MRF） | Q=0.504/0.519，Δp_total=2.065/1.378，Tz=0.993/0.865，η=0.524/0.414 |
+| 双入口（西抛物线均速 1.2 + 北抛物线均速 0.3） | Q_west=1.2015、Q_north=0.6002、比值 2.0019、Q_out=1.8017，质量不平衡 2.2e-10 |
+
+工程门禁：fmt/clippy `-D warnings`/test 全绿（90 个测试，基线 83 + 新增 7）。
+
+## 已知限制（v0.7.1）
 
 - 2D、层流、不可压、单相；无湍流模型、无空化、无 3D/轴向效应
   （叶轮眼圈入流以 2D 径向入流等效，无轮盖摩擦）。
@@ -374,6 +460,6 @@ server version 0.7.0。
 - 叶轮为径向直叶片 + 环形定子（无蜗壳/导叶）；均匀压力出口在
   尾迹扇区有局部回流（见上表），效率为该 2D 模型口径下的数值，
   不与真实泵效率直接对比。
-- Gmsh 输入仅 `.msh` 4.1 ASCII（Tri3/Quad4/Line2）；二进制网格
-  结构化报错。单 distinct 入口剖面（多入口不同剖面结构化报错）。
+- Gmsh 输入为 `.msh` 4.1 ASCII/二进制（Tri3/Quad4/Line2，小端）；
+  其它单元类型/大端二进制结构化报错。
 - 结构化方腔求解器仅作内部回归基准，工程特性只在非结构化路径。

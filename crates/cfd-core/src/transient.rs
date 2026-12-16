@@ -125,8 +125,12 @@ pub struct TransientConfig {
     pub momentum_inner_tolerance: f64,
     /// Non-orthogonal corrector loops per outer iteration (>= 1).
     pub non_orthogonal_correctors: usize,
-    /// Optional spatially varying inlet profile (overrides patch velocity).
+    /// Optional spatially varying inlet profile applied to every inlet
+    /// patch (legacy single-profile hook; per-patch profiles win).
     pub inlet_profile: Option<InletProfile>,
+    /// Per-patch inlet profiles indexed by mesh patch index; resolve
+    /// with [`TransientConfig::attach_inlet_profiles`].
+    pub inlet_profiles: Vec<Option<InletProfile>>,
     /// Initial velocity field value (uniform).
     pub initial_velocity: [f64; 2],
     /// Optional spatially varying initial field (overrides uniform value;
@@ -169,6 +173,7 @@ impl Default for TransientConfig {
             momentum_inner_tolerance: 1.0e-4,
             non_orthogonal_correctors: 1,
             inlet_profile: None,
+            inlet_profiles: Vec::new(),
             initial_velocity: [0.0, 0.0],
             initial_field: None,
             time_scheme: TimeScheme::Bdf2,
@@ -223,6 +228,15 @@ impl TransientConfig {
         Ok(())
     }
 
+    /// Resolve per-patch inlet profiles from the case (distinct
+    /// velocity/profile per inlet patch; see
+    /// [`SteadyConfig::attach_inlet_profiles`]).
+    pub fn attach_inlet_profiles(&mut self, mesh: &UnstructuredMesh, case: &CaseDefinition) {
+        let mut view = SteadyConfig::default();
+        view.attach_inlet_profiles(mesh, case);
+        self.inlet_profiles = view.inlet_profiles;
+    }
+
     fn steady_view(&self) -> SteadyConfig {
         SteadyConfig {
             density: self.density,
@@ -238,6 +252,7 @@ impl TransientConfig {
             momentum_inner_tolerance: self.momentum_inner_tolerance,
             non_orthogonal_correctors: self.non_orthogonal_correctors,
             inlet_profile: self.inlet_profile.clone(),
+            inlet_profiles: self.inlet_profiles.clone(),
             initial_velocity: self.initial_velocity,
             mrf: self.mrf.clone(),
         }

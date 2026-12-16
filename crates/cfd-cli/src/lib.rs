@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use cfd_core::mesh::BoundaryCondition;
 use cfd_core::postprocess::{mass_balance, wall_force};
-use cfd_core::simple::{solve_steady, InletProfile, SteadyConfig};
+use cfd_core::simple::{solve_steady, SteadyConfig};
 use cfd_core::transient::{solve_transient, SnapshotCallback, TransientConfig, TransientResult};
-use cfd_core::{BoundaryKind, CaseDefinition, InletProfileKind, SolveControl, SolverKind};
+use cfd_core::{CaseDefinition, SolveControl, SolverKind};
 use serde_json::{json, Value};
 use thiserror::Error;
 
@@ -247,41 +247,6 @@ pub struct SteadyCaseOutcome {
     pub elapsed_seconds: f64,
 }
 
-/// Spatially varying inlet profile for a case (single distinct parabolic
-/// inlet; the solver profile hook is point-based, so distinct profiles on
-/// several inlets cannot be represented yet). Shared by steady/transient.
-pub fn inlet_profile_for(case: &CaseDefinition) -> CliResult<Option<InletProfile>> {
-    let profiled: Vec<_> = case
-        .boundaries
-        .iter()
-        .filter(|b| b.kind == BoundaryKind::Inlet && b.profile != InletProfileKind::Uniform)
-        .collect();
-    match profiled.as_slice() {
-        [] => Ok(None),
-        [only] => {
-            let patch = (*only).clone();
-            Ok(Some(
-                Arc::new(move |point: [f64; 2]| patch.velocity_at(point)) as InletProfile,
-            ))
-        }
-        many => {
-            if many
-                .iter()
-                .all(|b| b.profile == many[0].profile && b.velocity == many[0].velocity)
-            {
-                let patch = many[0].clone();
-                Ok(Some(
-                    Arc::new(move |point: [f64; 2]| patch.velocity_at(point)) as InletProfile,
-                ))
-            } else {
-                Err(CliError::Solve(
-                    "distinct inlet profiles on multiple inlets are not supported yet".to_owned(),
-                ))
-            }
-        }
-    }
-}
-
 /// Load a case file + Gmsh mesh and run the steady SIMPLE solver.
 /// `mesh_arg` overrides the case `mesh_path` (resolved relative to the
 /// case file directory).
@@ -296,14 +261,12 @@ pub fn run_steady_case(case_path: &Path, mesh_arg: Option<&str>) -> CliResult<St
     let import = cfd_io::read_gmsh_msh(&mesh_path, &case)?;
     let mesh = &import.mesh;
 
-    let inlet_profile = inlet_profile_for(&case)?;
-
     let reference_velocity = case.effective_reference_velocity();
     let mut config = SteadyConfig {
-        inlet_profile,
         initial_velocity: case.initial_velocity.unwrap_or(case.inlet_velocity),
         ..SteadyConfig::from_case(&case, reference_velocity)
     };
+    config.attach_inlet_profiles(mesh, &case);
     config.attach_mrf(mesh, &case)?;
     let control = SolveControl::new();
     let started = std::time::Instant::now();
@@ -354,7 +317,7 @@ pub fn run_transient_case(
     let mesh_path = resolve_mesh_path(case_path, &case, mesh_arg)?;
     let import = cfd_io::read_gmsh_msh(&mesh_path, &case)?;
     let mut config = TransientConfig::from_case(&case)?;
-    config.inlet_profile = inlet_profile_for(&case)?;
+    config.attach_inlet_profiles(&import.mesh, &case);
     config.attach_mrf(&import.mesh, &case)?;
 
     let entries = Arc::new(std::sync::Mutex::new(Vec::<cfd_io::PvdEntry>::new()));

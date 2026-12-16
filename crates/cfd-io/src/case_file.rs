@@ -73,4 +73,59 @@ mod tests {
         assert!(parse_case_toml("density = -2.0\n").is_err());
         assert!(parse_case_json("{not json").is_err());
     }
+
+    #[test]
+    fn multi_inlet_case_toml_parses_distinct_profiles() -> TestResult {
+        // Phase 6: each inlet patch carries its own velocity/profile.
+        let case = parse_case_toml(
+            r#"
+name = "dual-inlet"
+[[boundaries]]
+name = "inlet_west"
+kind = "inlet"
+velocity = [1.2, 0.0]
+[boundaries.profile]
+kind = "parabolic_y"
+y_min = 0.0
+y_max = 1.0
+[[boundaries]]
+name = "inlet_north"
+kind = "inlet"
+velocity = [0.0, -0.3]
+[boundaries.profile]
+kind = "parabolic_x"
+x_min = 0.0
+x_max = 2.0
+"#,
+        )?;
+        assert_eq!(case.boundaries.len(), 2);
+        let west = case.boundary("inlet_west").ok_or("west missing")?;
+        let north = case.boundary("inlet_north").ok_or("north missing")?;
+        assert!((west.velocity_at([0.0, 0.5])[0] - 1.8).abs() < 1.0e-12);
+        assert!((north.velocity_at([1.0, 1.0])[1] + 0.45).abs() < 1.0e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_single_inlet_case_toml_still_parses() -> TestResult {
+        // Pre-Phase-6 case files (one distinct inlet, or none) remain
+        // valid: global inlet_velocity + one parabolic inlet.
+        let case = parse_case_toml(
+            r#"
+name = "legacy"
+inlet_velocity = [1.0, 0.0]
+[[boundaries]]
+name = "inlet"
+kind = "inlet"
+velocity = [1.0, 0.0]
+[boundaries.profile]
+kind = "parabolic_y"
+y_min = 0.0
+y_max = 1.0
+"#,
+        )?;
+        assert_eq!(case.boundaries.len(), 1);
+        assert_eq!(case.inlet_velocity, [1.0, 0.0]);
+        Ok(())
+    }
 }

@@ -1,4 +1,5 @@
-//! The MCP tool surface: 13 tools on the rmcp stdio server.
+//! The MCP tool surface: 14 tools on the rmcp stdio server (Phase 6
+//! adds `compare_cases`).
 //!
 //! Steady tools (Phase 3), transient PIMPLE (Phase 4: BDF1/BDF2,
 //! force history, snapshots/PVD, force-history + animation renders) and
@@ -32,7 +33,7 @@ use crate::render::{render_case_blocking, sample_field, RenderCaseParams};
 use crate::runner::{
     cancel_case, lock_manager, start_case, SharedCaseManager, DEFAULT_TIMEOUT_SECONDS,
 };
-use crate::state::{mesh_summary_json, CaseManager, CaseRecord, MeshRecord};
+use crate::state::{compare_cases_json, mesh_summary_json, CaseManager, CaseRecord, MeshRecord};
 use crate::{McpError, McpResult};
 
 /// Static description of one MCP tool.
@@ -107,6 +108,11 @@ pub const TOOLS: &[ToolDefinition] = &[
         name: "export_case_result",
         description: "Export VTK/VTU/PVD results for a case (PVD = transient snapshot series)",
         phase: "Phase 3",
+    },
+    ToolDefinition {
+        name: "compare_cases",
+        description: "Compare several cases side by side (mesh, convergence, Cd/Cl/St, Q/delta_p_total/Tz/eta, backflow, mass imbalance)",
+        phase: "Phase 6",
     },
     ToolDefinition {
         name: "render_case_result",
@@ -457,6 +463,21 @@ pub struct CaseIdParams {
 #[serde(default)]
 pub struct ListCasesParams {}
 
+/// Parameters of `compare_cases`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CompareCasesParams {
+    /// Case ids to compare, in table order (at least one).
+    pub case_ids: Vec<String>,
+    /// Wall patch for Cd/Cl (default: case force_patch, else
+    /// cylinder/blades/body/wall, else first wall patch).
+    #[serde(default)]
+    pub force_patch: Option<String>,
+    /// Multiplier for Cd/Cl on symmetry domains (e.g. 2.0 for a mirror
+    /// half-domain cylinder). Default 1.0.
+    #[serde(default)]
+    pub symmetry_multiplier: Option<f64>,
+}
+
 /// Parameters of `query_wall_forces`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct QueryWallForcesParams {
@@ -760,6 +781,43 @@ impl OpenFlowMcp {
             })
             .collect();
         ok(json!({"cases": cases, "meshes": meshes}))
+    }
+
+    /// Compare several cases side by side: mesh size, convergence,
+    /// iterations/time, Cd/Cl/St, pump metrics (Q, delta_p_total, Tz,
+    /// eta for MRF cases), outlet backflow and mass imbalance.
+    /// Inapplicable metrics are null; unfinished cases report state.
+    #[tool(
+        description = "Compare cases side by side (mesh/convergence/Cd/Cl/St/Q/delta_p_total/Tz/eta/backflow/mass imbalance); null for inapplicable metrics"
+    )]
+    async fn compare_cases(
+        &self,
+        Parameters(params): Parameters<CompareCasesParams>,
+    ) -> ToolResult {
+        if params.case_ids.is_empty() {
+            return Err(to_error_data(McpError::InvalidConfig(
+                "compare_cases needs at least one case_id".to_owned(),
+            )));
+        }
+        let multiplier = params.symmetry_multiplier.unwrap_or(1.0);
+        if !(multiplier.is_finite() && multiplier > 0.0) {
+            return Err(to_error_data(McpError::InvalidConfig(
+                "symmetry_multiplier must be finite and > 0".to_owned(),
+            )));
+        }
+        let records = {
+            let guard = lock_manager(&self.manager).map_err(to_error_data)?;
+            let mut records = Vec::with_capacity(params.case_ids.len());
+            for case_id in &params.case_ids {
+                records.push(guard.get_case(case_id).map_err(to_error_data)?.clone());
+            }
+            records
+        };
+        ok(compare_cases_json(
+            &records,
+            params.force_patch.as_deref(),
+            multiplier,
+        ))
     }
 
     /// Wall force on a patch (fluid-on-wall: Fx > 0 is drag) with Cd/Cl.
@@ -1107,7 +1165,7 @@ impl OpenFlowMcp {
 
 #[tool_handler(
     name = "openflow-rs",
-    version = "0.7.0",
+    version = "0.7.1",
     instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/query_wall_torque/sample_line/render_case_result. Steady, transient PIMPLE (Phase 4) and MRF rotating-zone (Phase 5, incl. impeller) implemented."
 )]
 impl ServerHandler for OpenFlowMcp {
@@ -1145,7 +1203,7 @@ mod tests {
 
     #[test]
     fn catalogue_is_complete_and_unique() {
-        assert_eq!(TOOLS.len(), 13);
+        assert_eq!(TOOLS.len(), 14);
         let names: BTreeSet<&str> = TOOLS.iter().map(|tool| tool.name).collect();
         assert_eq!(names.len(), TOOLS.len());
         for expected in [
@@ -1162,6 +1220,7 @@ mod tests {
             "get_centerline_profile",
             "export_case_result",
             "render_case_result",
+            "compare_cases",
         ] {
             assert!(tool_definition(expected).is_some(), "missing {expected}");
         }

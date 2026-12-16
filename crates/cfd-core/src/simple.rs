@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use crate::case::CaseDefinition;
+use crate::case::{BoundaryKind, CaseDefinition, InletProfileKind};
 use crate::error::{CoreError, CoreResult};
 use crate::gradient::{compute_limiter, pressure_boundary_values, LsqGradient};
 use crate::linalg::{
@@ -57,8 +57,15 @@ pub struct SteadyConfig {
     pub momentum_inner_tolerance: f64,
     /// Non-orthogonal corrector loops per outer iteration (>= 1).
     pub non_orthogonal_correctors: usize,
-    /// Optional spatially varying inlet profile (overrides patch velocity).
+    /// Optional spatially varying inlet profile applied to every inlet
+    /// patch (overrides patch velocity). Legacy single-profile hook;
+    /// per-patch profiles in `inlet_profiles` take precedence.
     pub inlet_profile: Option<InletProfile>,
+    /// Per-patch inlet profiles indexed by mesh patch index (`None` =
+    /// uniform patch velocity / global `inlet_profile`). Resolve from a
+    /// case with [`SteadyConfig::attach_inlet_profiles`]; this is what
+    /// makes several inlets with distinct velocities/profiles work.
+    pub inlet_profiles: Vec<Option<InletProfile>>,
     /// Initial velocity field value.
     pub initial_velocity: [f64; 2],
     /// Optional MRF rotating zone (Phase 5, absolute-velocity
@@ -82,6 +89,7 @@ impl Default for SteadyConfig {
             momentum_inner_tolerance: 1.0e-4,
             non_orthogonal_correctors: 1,
             inlet_profile: None,
+            inlet_profiles: Vec::new(),
             initial_velocity: [0.0, 0.0],
             mrf: None,
         }
@@ -116,6 +124,29 @@ impl SteadyConfig {
             None => None,
         };
         Ok(())
+    }
+
+    /// Resolve per-patch inlet profiles from the case boundary
+    /// assignments against the mesh patches. Every inlet patch with a
+    /// non-uniform profile (parabolic/radial) gets its own profile
+    /// closure, so several inlets may carry distinct mean velocities
+    /// and profile shapes (Phase 6; removes the former single distinct
+    /// inlet restriction). Uniform inlets keep their patch velocity.
+    pub fn attach_inlet_profiles(&mut self, mesh: &UnstructuredMesh, case: &CaseDefinition) {
+        self.inlet_profiles = mesh
+            .patches()
+            .iter()
+            .map(|patch| {
+                let definition = case.boundary(&patch.name)?;
+                if definition.kind != BoundaryKind::Inlet
+                    || definition.profile == InletProfileKind::Uniform
+                {
+                    return None;
+                }
+                let definition = definition.clone();
+                Some(Arc::new(move |point: [f64; 2]| definition.velocity_at(point)) as InletProfile)
+            })
+            .collect();
     }
 
     pub(crate) fn validate(&self) -> CoreResult<()> {
@@ -324,10 +355,15 @@ pub(crate) fn boundary_velocity(
             -omega * (face.centre[1] - centre[1]),
             omega * (face.centre[0] - centre[0]),
         ]),
-        BoundaryCondition::Inlet { velocity } => Some(match &config.inlet_profile {
-            Some(profile) => profile(face.centre),
-            None => velocity,
-        }),
+        BoundaryCondition::Inlet { velocity } => Some(
+            match config.inlet_profiles.get(patch).and_then(|p| p.as_ref()) {
+                Some(profile) => profile(face.centre),
+                None => match &config.inlet_profile {
+                    Some(profile) => profile(face.centre),
+                    None => velocity,
+                },
+            },
+        ),
         // Symmetry: zero normal flux but tangential velocity is extrapolated,
         // so no Dirichlet value is supplied for gradients/reconstruction.
         BoundaryCondition::Symmetry => None,
@@ -1121,6 +1157,99 @@ mod tests {
             solve_steady(&mesh, &config, &control),
             Err(CoreError::Cancelled)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn dual_inlets_with_distinct_profiles_keep_flow_ratio() -> CoreResult<()> {
+        // 2x1 channel fed from the west (parabolic, mean 1.2 over
+        // height 1 -> Q_west = 1.2) and from the north (parabolic,
+        // mean downward 0.3 over width 2 -> Q_north = 0.6); east is a
+        // pressure outlet, south a wall. Distinct per-patch profiles
+        // must both be honoured (Phase 6 multi-inlet).
+        let patches = [
+            Patch::new(
+                "inlet_west",
+                BoundaryCondition::Inlet {
+                    velocity: [1.2, 0.0],
+                },
+            ),
+            Patch::new(
+                "outlet",
+                BoundaryCondition::PressureOutlet { pressure: 0.0 },
+            ),
+            Patch::new(
+                "bottom",
+                BoundaryCondition::Wall {
+                    velocity: [0.0, 0.0],
+                },
+            ),
+            Patch::new(
+                "inlet_north",
+                BoundaryCondition::Inlet {
+                    velocity: [0.0, -0.3],
+                },
+            ),
+        ];
+        let mesh = UnstructuredMesh::quad_grid(40, 20, patches, |x, y| [2.0 * x, y])?;
+        let case = CaseDefinition {
+            dynamic_viscosity: 0.05,
+            boundaries: vec![
+                crate::case::BoundaryPatchDefinition {
+                    name: "inlet_west".to_owned(),
+                    kind: BoundaryKind::Inlet,
+                    velocity: [1.2, 0.0],
+                    profile: InletProfileKind::ParabolicY {
+                        y_min: 0.0,
+                        y_max: 1.0,
+                    },
+                    ..Default::default()
+                },
+                crate::case::BoundaryPatchDefinition {
+                    name: "inlet_north".to_owned(),
+                    kind: BoundaryKind::Inlet,
+                    velocity: [0.0, -0.3],
+                    profile: InletProfileKind::ParabolicX {
+                        x_min: 0.0,
+                        x_max: 2.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..CaseDefinition::default()
+        };
+        let mut config = SteadyConfig {
+            viscosity: 0.05,
+            max_iterations: 3000,
+            initial_velocity: [0.5, 0.0],
+            ..SteadyConfig::default()
+        };
+        config.attach_inlet_profiles(&mesh, &case);
+        assert!(config.inlet_profiles[0].is_some());
+        assert!(config.inlet_profiles[3].is_some());
+        let result = solve_steady(&mesh, &config, &SolveControl::new())?;
+        assert!(result.converged, "{:?}", result.final_residuals());
+        let patch_flow = |name: &str| -> f64 {
+            let patch = mesh.patch_index(name).unwrap_or(usize::MAX);
+            mesh.patch_faces(patch)
+                .iter()
+                .map(|&fi| result.face_flux[fi])
+                .sum()
+        };
+        // Inlet mass fluxes are negative (into the domain), rho = 1.
+        let q_west = -patch_flow("inlet_west");
+        let q_north = -patch_flow("inlet_north");
+        let q_out = patch_flow("outlet");
+        assert!((q_west - 1.2).abs() < 0.02, "Q_west {q_west}");
+        assert!((q_north - 0.6).abs() < 0.02, "Q_north {q_north}");
+        assert!(
+            (q_west / q_north - 2.0).abs() < 0.05,
+            "flow ratio {}",
+            q_west / q_north
+        );
+        assert!((q_out - 1.8).abs() < 0.02, "Q_out {q_out}");
+        let mb = crate::postprocess::mass_balance(&mesh, &result.face_flux);
+        assert!(mb.relative_imbalance < 1.0e-6, "{mb:?}");
         Ok(())
     }
 }

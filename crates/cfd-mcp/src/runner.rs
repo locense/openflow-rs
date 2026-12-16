@@ -17,9 +17,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cfd_core::simple::{solve_steady, InletProfile, SteadyConfig};
+use cfd_core::simple::{solve_steady, SteadyConfig};
 use cfd_core::transient::{solve_transient, SnapshotCallback, TransientConfig};
-use cfd_core::{BoundaryKind, CaseDefinition, InletProfileKind, SolveControl, SolverKind};
+use cfd_core::{CaseDefinition, SolveControl, SolverKind};
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::{Peer, RoleServer};
 use serde_json::Value;
@@ -82,40 +82,6 @@ where
     }
 }
 
-/// Spatially varying inlet profile (mirrors the CLI path exactly so both
-/// entry points solve identical cases).
-fn inlet_profile_for(definition: &CaseDefinition) -> McpResult<Option<InletProfile>> {
-    let profiled: Vec<_> = definition
-        .boundaries
-        .iter()
-        .filter(|b| b.kind == BoundaryKind::Inlet && b.profile != InletProfileKind::Uniform)
-        .collect();
-    match profiled.as_slice() {
-        [] => Ok(None),
-        [only] => {
-            let patch = (*only).clone();
-            Ok(Some(
-                Arc::new(move |point: [f64; 2]| patch.velocity_at(point)) as InletProfile,
-            ))
-        }
-        many => {
-            if many
-                .iter()
-                .all(|b| b.profile == many[0].profile && b.velocity == many[0].velocity)
-            {
-                let patch = many[0].clone();
-                Ok(Some(
-                    Arc::new(move |point: [f64; 2]| patch.velocity_at(point)) as InletProfile,
-                ))
-            } else {
-                Err(McpError::InvalidConfig(
-                    "distinct inlet profiles on multiple inlets are not supported yet".to_owned(),
-                ))
-            }
-        }
-    }
-}
-
 /// Solve one case from its definition + mesh file (blocking).
 ///
 /// Steady SIMPLE, transient PIMPLE (Phase 4) and MRF rotating-zone
@@ -131,10 +97,9 @@ pub fn solve_case_blocking(
     control: &SolveControl,
 ) -> McpResult<CaseResultData> {
     let import = cfd_io::read_gmsh_msh(mesh_path, definition)?;
-    let inlet_profile = inlet_profile_for(definition)?;
     if definition.solver == SolverKind::Transient {
         let mut config = TransientConfig::from_case(definition)?;
-        config.inlet_profile = inlet_profile;
+        config.attach_inlet_profiles(&import.mesh, definition);
         config.attach_mrf(&import.mesh, definition)?;
         let snapshots = Arc::new(Mutex::new(Vec::<SnapshotData>::new()));
         let callback: Option<SnapshotCallback> = if definition.snapshot_interval.is_some() {
@@ -199,12 +164,12 @@ pub fn solve_case_blocking(
         });
     }
     let mut config = SteadyConfig {
-        inlet_profile,
         initial_velocity: definition
             .initial_velocity
             .unwrap_or(definition.inlet_velocity),
         ..SteadyConfig::from_case(definition, definition.effective_reference_velocity())
     };
+    config.attach_inlet_profiles(&import.mesh, definition);
     config.attach_mrf(&import.mesh, definition)?;
     let started = Instant::now();
     let result = solve_steady(&import.mesh, &config, control)?;

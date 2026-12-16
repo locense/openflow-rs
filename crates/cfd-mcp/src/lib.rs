@@ -14,7 +14,8 @@
 //! - [`runner`] — background `spawn_blocking` solves with cancellation,
 //!   timeout and progress callbacks, plus the Python subprocess helper
 //!   (180 s timeout, process termination, structured errors).
-//! - [`tools`] — the 13 MCP tools and the rmcp server handler.
+//! - [`tools`] — the 14 MCP tools (incl. Phase 6 `compare_cases`) and
+//!   the rmcp server handler.
 //! - [`mesh_gen`] — Gmsh mesh templates via a Python subprocess.
 //! - [`render`] — headless matplotlib rendering via a Python subprocess.
 //!
