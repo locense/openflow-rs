@@ -1,5 +1,28 @@
 {
  "phase": 10,
+ "release": {
+  "version": "1.0.0",
+  "accepted_revised_criteria": true,
+  "decision": "User adjudication option A (2026-12-16): accept revised acceptance criteria and release v1.0.0; do not retune standard SST coefficients to fit the log-law slope, do not spend extra compute forcing the deep low-flow points; record the flat-plate u+ log-region slope and deep low-flow head flattening/statistical fluctuation honestly in known limitations.",
+  "original_gates": {
+   "total": 15,
+   "passed": 12,
+   "failed": [
+    "flatplate_log_slope_2.44_pm_0.15",
+    "urans_dp_strictly_decreasing",
+    "urans_half_window_eta_diff_le_0.02"
+   ]
+  },
+  "figures": [
+   "figures/phase10_flatplate_cf.png",
+   "figures/phase10_flatplate_uplus.png",
+   "figures/phase10_backstep_cf.png",
+   "figures/phase10_urans_performance_curve.png",
+   "figures/phase10_impeller_nut.png",
+   "figures/phase10_impeller_yplus.png"
+  ],
+  "note": "Measured data and gate pass/fail flags are unchanged from the Phase 10 run (server version 0.9.0 at measurement time); this block only records the release decision."
+ },
  "server": {
   "name": "openflow-rs",
   "version": "0.9.0"

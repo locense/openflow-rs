@@ -1774,7 +1774,7 @@ impl OpenFlowMcp {
 
 #[tool_handler(
     name = "openflow-rs",
-    version = "0.9.0",
+    version = "1.0.0",
     instructions = "openflow-rs 2D FVM CFD: generate_mesh -> create_or_update_case -> start_simulation (async, progress/cancel) -> query_wall_forces/query_wall_torque/sample_line/render_case_result. Steady, transient PIMPLE, MRF rotating-zone (incl. impeller), parameter sweep/performance curve, and Menter k-omega SST turbulence (turbulence_model=k_omega_sst, render nut/yplus) implemented."
 )]
 impl ServerHandler for OpenFlowMcp {

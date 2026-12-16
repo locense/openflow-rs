@@ -1,7 +1,7 @@
 # openflow-rs
 
 开源 2D 有限体积法（FVM）流体仿真软件：**纯 Rust 数值内核 + Fluent 级工程验证 +
-SolidCraft 式 AI 闭环 MCP 控制架构**。**当前版本 v0.9.0**（Phase 0–5 于 v0.7.0 收官：
+SolidCraft 式 AI 闭环 MCP 控制架构**。**当前版本 v1.0.0**（Phase 0–5 于 v0.7.0 收官：
 稳态/瞬态求解器、卡门涡街动画、旋转机械 MRF 离心叶轮与完整 MCP 工具链；
 Phase 6 补齐开源展示、多算例对比、二进制网格与多入口剖面；
 Phase 7 求解器性能与时间积分升级：rayon 多核并行、平滑聚合 AMG 预条件器、
@@ -9,7 +9,9 @@ Phase 7 求解器性能与时间积分升级：rayon 多核并行、平滑聚合
 Phase 8 离心叶轮工程化：后弯叶片 + 加长无叶扩压段、
 `run_parameter_sweep` 参数扫描与 Q-H-η 性能曲线自动出图；
 Phase 9 Menter k-ω SST 湍流模型 + 自动壁面处理，
-平板湍流边界层 Cf 与高雷诺数叶轮 Q-H-η 定量验证，第二阶段收官）。
+平板湍流边界层 Cf 与高雷诺数叶轮 Q-H-η 定量验证，第二阶段收官；
+Phase 10 正式版精修：SST 审计修复（MRF 标量通量真 bug）、湍流后台阶基准、
+叶片边界层网格、URANS 时均与 BVH 壁面距离，v1.0.0 正式发布）。
 
 ![卡门涡街涡量动画（圆柱 Re=100，St=0.1648，平均 Cd=1.355，Cl 幅值 0.330）](figures/phase4_karman.gif)
 
@@ -202,6 +204,7 @@ python3 -m venv .venv
 | 7 | 求解器性能与时间积分升级（rayon 并行、平滑聚合 AMG、自适应 dt + 变步长 BDF2） | 三规模性能矩阵大网格综合提速 ≥2.5×；变步 Couette 二阶；Karman 零回归 | v0.8.0 |
 | 8 | 离心叶轮工程化（后弯叶片 β2、加长无叶扩压段、`run_parameter_sweep`、Q-H-η 性能曲线） | ≥5 流量点残差/质量 <1e-6、设计点出口回流 <10%、Δp(Q) 下降、η(Q) 内峰 BEP；径向直叶片回归 | v0.8.5 |
 | 9 | Menter k-ω SST 湍流 + 自动壁面处理 + 高 Re 叶轮 | 平板 Re_L=2e6 Cf 对 White 关联式误差 ≤10%、u+(y+) 对数律量化；高 Re 叶轮 Re_ω=2e4 ≥5 点 Q-H-η、Δp(Q) 下降、BEP 内峰、y+/μt/μ/回流逐点报告；湍流 MCP E2E；层流回归零退化 | v0.9.0 |
+| 10 | 正式版精修（SST 审计修复、湍流后台阶基准、叶片边界层网格、URANS 时均、BVH 壁面距离） | 原 15 项门禁通过 12 项；3 项未达（对数律斜率、深度小流量 Δp 严格单调、半窗统计）经用户裁决接受修订口径如实记录，见 Phase 10 说明与已知限制 | v1.0.0 |
 
 ## 当前状态
 
@@ -735,14 +738,20 @@ render nut/yplus → export VTU 含 k/omega/nut 且 k/ω 严格正）通过；
 VTU 湍流场等）。
 
 
-**Phase 10 精修（未打 v1.0.0 tag，2026-12-16）**：SST 审计修复、
+**Phase 10 精修与 v1.0.0 正式发布（2026-12-16）**：SST 审计修复、
 湍流分离基准、边界层网格、URANS 时均与 BVH 壁面距离。
 量化验收 `scripts/validate_phase10.py`（真实 stdio JSON-RPC E2E，
 明细 [`validation/phase10.json`](validation/phase10.json)，
-图 `figures/phase10_*.png`）15 项门禁通过 12 项；
-**平板对数律斜率、URANS 低流量 Δp 严格单调与半窗统计收敛
-3 项未达门禁，故按“正式版宁缺毋滥”未升 1.0.0、未打 tag**，
-根因与差距如实记录如下。
+代表图 `figures/phase10_flatplate_cf.png`、
+`figures/phase10_flatplate_uplus.png`、
+`figures/phase10_backstep_cf.png`、
+`figures/phase10_urans_performance_curve.png`、
+`figures/phase10_impeller_nut.png`、
+`figures/phase10_impeller_yplus.png`）原 15 项门禁通过 12 项；
+**平板对数律斜率、URANS 深度小流量 Δp 严格单调与半窗统计收敛
+3 项未达原门禁**。经用户裁决（方案 A）接受修订验收口径正式发布
+v1.0.0：不改标准 SST 系数凑对数律斜率、不为深度小流量点额外
+硬磨算力，3 项差距如实写入下方说明与已知限制，实测数据不改。
 
 - **μt/μ 尖峰根因（已修复）**：k/ω 标量对流此前在 MRF 旋转区使用
   绝对通量、且旋转壁面保留扫掠通量源项 −F_abs,w·ωw，与动量的
@@ -822,7 +831,7 @@ VTU 湍流场等）。
   （119 个测试，基线 115 + 新增 4）。
 
 
-## 已知限制（v0.9.0 + Phase 10）
+## 已知限制（v1.0.0）
 
 - 2D、不可压、单相；湍流为 Menter k-ω SST（无转捩模型、无曲率/旋转
   修正、无空化、无 3D/轴向效应；叶轮眼圈入流以 2D 径向入流等效，
